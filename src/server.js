@@ -60,4 +60,12 @@ app.listen(config.port, () => {
   console.log(`[server] ouvindo na porta ${config.port}`);
   console.log(`[server] URL pública: ${config.publicUrl || '(derivada da requisição)'}`);
   console.log(`[server] uazapi: ${config.uazapiUrl} | envio ${config.allowSend ? 'habilitado' : 'DESABILITADO'}`);
+  // Checagem na inicialização (não interrompe o servidor se falhar).
+  uazapi
+    .status()
+    .then((s) => {
+      const inst = s?.instance || {};
+      console.log(`[uazapi] instância "${inst.name || '?'}" status=${inst.status || '?'} conectado=${s?.status?.connected ?? '?'}`);
+    })
+    .catch((err) => console.error(`[uazapi] falha ao consultar status: ${err.message}`));
 });
