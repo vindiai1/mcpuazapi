@@ -2,11 +2,16 @@ import express from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { loadConfig } from './config.js';
 import { createOAuth } from './oauth.js';
-import { createUazapiClient } from './uazapi.js';
+import { createInstanceRegistry } from './uazapi.js';
 import { createMcpServer } from './tools.js';
 
 const config = loadConfig();
-const uazapi = createUazapiClient({ baseUrl: config.uazapiUrl, token: config.uazapiToken });
+const registry = createInstanceRegistry({
+  baseUrl: config.uazapiUrl,
+  adminToken: config.uazapiAdminToken,
+  instanceToken: config.uazapiToken,
+  allowedNames: config.uazapiInstances,
+});
 const { router: oauthRouter, requireBearer } = createOAuth(config);
 
 const app = express();
@@ -34,7 +39,7 @@ app.use(oauthRouter);
 
 // Endpoint MCP (Streamable HTTP, modo sem sessão: um servidor por requisição).
 app.post('/mcp', requireBearer, express.json({ limit: '1mb' }), async (req, res) => {
-  const server = createMcpServer({ uazapi, allowSend: config.allowSend });
+  const server = createMcpServer({ registry, allowSend: config.allowSend });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
     transport.close();
@@ -60,12 +65,12 @@ app.listen(config.port, () => {
   console.log(`[server] ouvindo na porta ${config.port}`);
   console.log(`[server] URL pública: ${config.publicUrl || '(derivada da requisição)'}`);
   console.log(`[server] uazapi: ${config.uazapiUrl} | envio ${config.allowSend ? 'habilitado' : 'DESABILITADO'}`);
-  // Checagem na inicialização (não interrompe o servidor se falhar).
-  uazapi
-    .status()
-    .then((s) => {
-      const inst = s?.instance || {};
-      console.log(`[uazapi] instância "${inst.name || '?'}" status=${inst.status || '?'} conectado=${s?.status?.connected ?? '?'}`);
+  // Checagem na inicialização (não interrompe o servidor se falhar). Nunca loga tokens.
+  registry
+    .all({ refresh: true })
+    .then((list) => {
+      console.log(`[uazapi] ${list.length} instância(s) disponível(is):`);
+      for (const i of list) console.log(`[uazapi]  - "${i.name}" (${i.profileName || 'sem nome de perfil'}) status=${i.status || '?'}`);
     })
-    .catch((err) => console.error(`[uazapi] falha ao consultar status: ${err.message}`));
+    .catch((err) => console.error(`[uazapi] falha ao listar instâncias: ${err.message}`));
 });

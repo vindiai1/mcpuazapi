@@ -4,11 +4,20 @@ Servidor MCP remoto (Streamable HTTP) com login OAuth 2.1, para usar como
 **conector personalizado** no Claude. Permite ler e listar grupos, membros e
 mensagens do WhatsApp e responder neles, via [uazapiGO](https://uazapi.com).
 
+## Várias instâncias (números)
+
+Com `UAZAPI_ADMIN_TOKEN`, o servidor atende várias instâncias da uazapi. Toda ferramenta
+aceita o parâmetro `instance` (nome completo ou parcial, ex.: `vindi`). `list_groups` e
+`list_chats` sem `instance` buscam em todas e indicam em qual instância está cada resultado.
+O admin token é usado apenas para `GET /instance/all` e nunca sai do servidor.
+
+\* Defina `UAZAPI_ADMIN_TOKEN` ou `UAZAPI_TOKEN`.
+
 ## Ferramentas
 
 | Ferramenta | O que faz |
 |---|---|
-| `whatsapp_status` | Mostra se a instância está conectada e o número em uso |
+| `whatsapp_status` | Lista as instâncias e se cada uma está conectada |
 | `list_groups` | Lista/busca grupos (paginado) |
 | `get_group` | Detalhes de um grupo (descrição, configurações, nº de membros) |
 | `list_group_members` | Membros do grupo com nome, telefone e papel (admin/membro) |
@@ -35,7 +44,9 @@ Com `ALLOW_SEND=false` as três últimas ficam desativadas (somente leitura).
 | Variável | Obrigatória | Descrição |
 |---|---|---|
 | `UAZAPI_URL` | sim | URL da sua instância, ex.: `https://SEU-SUBDOMINIO.uazapi.com` |
-| `UAZAPI_TOKEN` | sim | Token da instância (header `token`) |
+| `UAZAPI_ADMIN_TOKEN` | sim* | Admin token do servidor: o MCP lista as instâncias e usa o token de cada uma |
+| `UAZAPI_INSTANCES` | não | Nomes das instâncias liberadas, separados por vírgula (vazio = todas) |
+| `UAZAPI_TOKEN` | sim* | Alternativa: token de uma única instância |
 | `LOGIN_PASSWORD` | sim | Senha da tela de login (mín. 12 caracteres) |
 | `AUTH_SECRET` | sim | Segredo aleatório, mín. 32 caracteres |
 | `PUBLIC_URL` | não | URL pública; na Railway usa `RAILWAY_PUBLIC_DOMAIN` automaticamente |

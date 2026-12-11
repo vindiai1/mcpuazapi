@@ -76,3 +76,86 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
       request('POST', '/message/download', { body: { id, return_link: true, return_base64: false, transcribe } }),
   };
 }
+
+// Registro de instâncias. Com admin token, lista as instâncias do servidor
+// (GET /instance/all) e cria um cliente para cada uma usando o token dela.
+// O admin token só é usado para essa listagem e nunca sai do servidor.
+export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, allowedNames = [], cacheMs = 60_000 }) {
+  const allowed = allowedNames.map((n) => n.toLowerCase());
+  let cache = null;
+  let cacheAt = 0;
+
+  async function load() {
+    const list = [];
+    if (adminToken) {
+      const res = await fetch(`${baseUrl}/instance/all`, {
+        headers: { admintoken: adminToken, Accept: 'application/json' },
+        signal: AbortSignal.timeout(30_000),
+      });
+      const text = await res.text();
+      if (!res.ok) throw new UazapiError(`uazapi GET /instance/all -> HTTP ${res.status}: ${text.slice(0, 200)}`, res.status, text);
+      const data = JSON.parse(text);
+      const items = Array.isArray(data) ? data : data?.instances || [];
+      for (const inst of items) {
+        if (!inst?.token) continue;
+        if (allowed.length && !allowed.includes(String(inst.name || '').toLowerCase())) continue;
+        list.push({
+          name: inst.name || inst.id,
+          profileName: inst.profileName,
+          status: inst.status,
+          number: inst.owner && /^\d+$/.test(String(inst.owner)) ? String(inst.owner) : undefined,
+          client: createUazapiClient({ baseUrl, token: inst.token }),
+        });
+      }
+    }
+    if (instanceToken && !list.length) {
+      const client = createUazapiClient({ baseUrl, token: instanceToken });
+      let name = 'principal';
+      let status;
+      try {
+        const s = await client.status();
+        name = s?.instance?.name || name;
+        status = s?.instance?.status;
+      } catch {
+        /* status consultado de novo nas ferramentas */
+      }
+      list.push({ name, status, client });
+    }
+    return list;
+  }
+
+  async function all({ refresh = false } = {}) {
+    if (!cache || refresh || Date.now() - cacheAt > cacheMs) {
+      cache = await load();
+      cacheAt = Date.now();
+    }
+    return cache;
+  }
+
+  const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+
+  // Resolve uma instância pelo nome (exato ou parcial). Se só houver uma, ela é o padrão.
+  async function get(name) {
+    const list = await all();
+    if (!list.length) throw new Error('Nenhuma instância da uazapi disponível.');
+    if (!name) {
+      if (list.length === 1) return list[0];
+      throw new Error(`Informe o parâmetro "instance". Instâncias disponíveis: ${list.map((i) => i.name).join(', ')}`);
+    }
+    const q = norm(name);
+    const exact = list.find((i) => norm(i.name) === q || norm(i.profileName) === q);
+    if (exact) return exact;
+    const partial = list.filter((i) => norm(i.name).includes(q) || norm(i.profileName).includes(q));
+    if (partial.length === 1) return partial[0];
+    throw new Error(
+      `Instância "${name}" ${partial.length ? 'ambígua' : 'não encontrada'}. Disponíveis: ${list.map((i) => i.name).join(', ')}`,
+    );
+  }
+
+  // Lista de instâncias a consultar: a pedida, ou todas.
+  async function select(name) {
+    return name ? [await get(name)] : all();
+  }
+
+  return { all, get, select };
+}

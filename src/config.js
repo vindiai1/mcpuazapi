@@ -26,11 +26,22 @@ export function loadConfig() {
     throw new Error('LOGIN_PASSWORD precisa ter pelo menos 12 caracteres.');
   }
 
+  if (!optional('UAZAPI_ADMIN_TOKEN', '') && !optional('UAZAPI_TOKEN', '')) {
+    throw new Error('Defina UAZAPI_ADMIN_TOKEN (todas as instâncias) ou UAZAPI_TOKEN (token de uma instância).');
+  }
+
   return {
     port: Number(optional('PORT', '8080')),
     publicUrl: publicUrl.replace(/\/+$/, ''),
     uazapiUrl: required('UAZAPI_URL').replace(/\/+$/, ''),
-    uazapiToken: required('UAZAPI_TOKEN'),
+    // Use UAZAPI_ADMIN_TOKEN (descobre as instâncias sozinho) e/ou UAZAPI_TOKEN (uma instância só).
+    uazapiAdminToken: optional('UAZAPI_ADMIN_TOKEN', ''),
+    uazapiToken: optional('UAZAPI_TOKEN', ''),
+    // Nomes das instâncias liberadas (separados por vírgula). Vazio = todas as do servidor.
+    uazapiInstances: optional('UAZAPI_INSTANCES', '')
+      .split(',')
+      .map((n) => n.trim())
+      .filter(Boolean),
     loginPassword,
     authSecret,
     accessTokenTtl: Number(optional('ACCESS_TOKEN_TTL_SECONDS', String(60 * 60))), // 1h

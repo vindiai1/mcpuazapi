@@ -115,37 +115,64 @@ function wrap(fn) {
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
-export function createMcpServer({ uazapi, allowSend }) {
+const instanceParam = z
+  .string()
+  .optional()
+  .describe('Nome da instância/número do WhatsApp (ex.: "denis vindi"). Veja whatsapp_status.');
+
+export function createMcpServer({ registry, allowSend }) {
   const server = new McpServer(
-    { name: 'whatsapp-uazapi', version: '1.0.0' },
+    { name: 'whatsapp-uazapi', version: '1.1.0' },
     {
       instructions:
-        'Acesso ao WhatsApp via uazapi. Para achar um grupo use list_groups (busca por nome); para conversas recentes use list_chats. ' +
+        'Acesso ao WhatsApp via uazapi, com uma ou mais instâncias (números). whatsapp_status lista as instâncias. ' +
+        'list_groups e list_chats buscam em todas as instâncias se "instance" não for informado; o campo "instance" de cada resultado ' +
+        'diz em qual número o grupo/conversa está — passe esse valor nas outras ferramentas. ' +
         'Leia mensagens com read_messages usando o id do chat (ex.: 120363...@g.us ou 5511999999999@s.whatsapp.net). ' +
-        'Antes de enviar qualquer mensagem com send_message, mostre o texto ao usuário e confirme o destino.',
+        'Antes de enviar qualquer mensagem com send_message, mostre o texto ao usuário e confirme o destino e a instância.',
     },
   );
+
+  // Executa em várias instâncias e junta os resultados, marcando a origem.
+  async function across(instance, fn) {
+    const list = await registry.select(instance);
+    const results = await Promise.all(
+      list.map(async (inst) => {
+        try {
+          return { inst, data: await fn(inst.client) };
+        } catch (err) {
+          return { inst, error: err?.message || String(err) };
+        }
+      }),
+    );
+    if (results.every((r) => r.error)) throw new Error(results.map((r) => `[${r.inst.name}] ${r.error}`).join(' | '));
+    return results;
+  }
 
   server.registerTool(
     'whatsapp_status',
     {
-      title: 'Status da conexão do WhatsApp',
-      description: 'Mostra se a instância da uazapi está conectada ao WhatsApp e qual número está em uso.',
-      inputSchema: {},
+      title: 'Instâncias e status do WhatsApp',
+      description: 'Lista as instâncias (números de WhatsApp) disponíveis e se cada uma está conectada.',
+      inputSchema: { instance: instanceParam },
       annotations: READ,
     },
-    wrap(async () => {
-      const s = await uazapi.status();
-      const inst = s?.instance || {};
-      return clean({
-        connected: s?.status?.connected ?? inst.status === 'connected',
-        loggedIn: s?.status?.loggedIn,
-        status: inst.status,
-        name: inst.name,
-        profileName: inst.profileName,
-        number: (s?.status?.jid?.user || inst.owner || '').toString() || undefined,
-        isBusiness: inst.isBusiness,
-      });
+    wrap(async ({ instance }) => {
+      const results = await across(instance, (c) => c.status());
+      return {
+        instances: results.map(({ inst, data: s, error }) => {
+          const i = s?.instance || {};
+          return clean({
+            instance: inst.name,
+            connected: error ? false : s?.status?.connected ?? i.status === 'connected',
+            status: i.status || inst.status,
+            profileName: i.profileName || inst.profileName,
+            number: inst.number || (s?.status?.jid?.user ? String(s.status.jid.user) : undefined),
+            isBusiness: i.isBusiness,
+            error,
+          });
+        }),
+      };
     }),
   );
 
@@ -153,19 +180,32 @@ export function createMcpServer({ uazapi, allowSend }) {
     'list_groups',
     {
       title: 'Listar grupos',
-      description: 'Lista os grupos do WhatsApp em que a conta participa, com busca opcional por nome, descrição ou id. Use o "id" retornado nas outras ferramentas.',
+      description:
+        'Lista os grupos do WhatsApp, com busca opcional por nome, descrição ou id. Sem "instance", busca em todas as instâncias. ' +
+        'Use o "id" e a "instance" retornados nas outras ferramentas.',
       inputSchema: {
         search: z.string().optional().describe('Trecho do nome do grupo (ou id) para filtrar'),
-        limit: z.number().int().min(1).max(200).default(50).describe('Quantidade por página'),
+        instance: instanceParam,
+        limit: z.number().int().min(1).max(200).default(50).describe('Quantidade por página (por instância)'),
         offset: z.number().int().min(0).default(0).describe('Deslocamento para paginação (use nextOffset)'),
         refresh: z.boolean().default(false).describe('Força atualizar a lista direto do WhatsApp (mais lento; use só se faltar algum grupo)'),
       },
       annotations: READ,
     },
-    wrap(async ({ search, limit, offset, refresh }) => {
-      const r = await uazapi.listGroups({ search, limit, offset, force: refresh });
-      const groups = (r?.groups || []).map(formatGroupSummary);
-      return clean({ groups, total: r?.pagination?.totalRecords, hasMore: r?.pagination?.hasMore, nextOffset: r?.pagination?.hasMore ? r.pagination.nextOffset : undefined });
+    wrap(async ({ search, instance, limit, offset, refresh }) => {
+      const results = await across(instance, (c) => c.listGroups({ search, limit, offset, force: refresh }));
+      const groups = [];
+      const pages = [];
+      for (const { inst, data, error } of results) {
+        if (error) {
+          pages.push({ instance: inst.name, error });
+          continue;
+        }
+        for (const g of data?.groups || []) groups.push({ instance: inst.name, ...formatGroupSummary(g) });
+        const p = data?.pagination || {};
+        pages.push(clean({ instance: inst.name, total: p.totalRecords, hasMore: p.hasMore, nextOffset: p.hasMore ? p.nextOffset : undefined }));
+      }
+      return { groups, pagination: pages };
     }),
   );
 
@@ -176,13 +216,16 @@ export function createMcpServer({ uazapi, allowSend }) {
       description: 'Mostra os detalhes de um grupo: nome, descrição, configurações, data de criação e quantidade de membros/admins.',
       inputSchema: {
         group_id: z.string().describe('Id do grupo (ex.: 120363153742561022@g.us)'),
+        instance: instanceParam,
       },
       annotations: READ,
     },
-    wrap(async ({ group_id }) => {
-      const g = await uazapi.groupInfo(toChatId(group_id));
+    wrap(async ({ group_id, instance }) => {
+      const inst = await registry.get(instance);
+      const g = await inst.client.groupInfo(toChatId(group_id));
       const members = Array.isArray(g?.Participants) ? g.Participants : [];
       return clean({
+        instance: inst.name,
         id: g.JID,
         name: g.Name,
         description: g.Topic,
@@ -208,20 +251,22 @@ export function createMcpServer({ uazapi, allowSend }) {
       description: 'Lista os membros de um grupo com nome, telefone (quando disponível) e papel (admin/membro).',
       inputSchema: {
         group_id: z.string().describe('Id do grupo (ex.: 120363153742561022@g.us)'),
+        instance: instanceParam,
         admins_only: z.boolean().default(false).describe('Retornar só administradores'),
         search: z.string().optional().describe('Filtrar por trecho do nome ou telefone'),
       },
       annotations: READ,
     },
-    wrap(async ({ group_id, admins_only, search }) => {
-      const g = await uazapi.groupInfo(toChatId(group_id));
+    wrap(async ({ group_id, instance, admins_only, search }) => {
+      const inst = await registry.get(instance);
+      const g = await inst.client.groupInfo(toChatId(group_id));
       let members = (Array.isArray(g?.Participants) ? g.Participants : []).map(formatMember);
       if (admins_only) members = members.filter((m) => m.role !== 'member');
       if (search) {
         const q = search.toLowerCase();
         members = members.filter((m) => `${m.name || ''} ${m.phone || ''} ${m.id || ''}`.toLowerCase().includes(q));
       }
-      return { group: g?.Name, total: members.length, members };
+      return { instance: inst.name, group: g?.Name, total: members.length, members };
     }),
   );
 
@@ -229,30 +274,39 @@ export function createMcpServer({ uazapi, allowSend }) {
     'list_chats',
     {
       title: 'Listar conversas',
-      description: 'Lista as conversas (grupos e contatos) ordenadas pela mensagem mais recente. Bom para ver o que chegou de novo.',
+      description:
+        'Lista as conversas (grupos e contatos) ordenadas pela mensagem mais recente. Sem "instance", busca em todas as instâncias. Bom para ver o que chegou de novo.',
       inputSchema: {
         search: z.string().optional().describe('Trecho do nome do contato/grupo'),
+        instance: instanceParam,
         only_groups: z.boolean().default(false).describe('Somente grupos'),
         only_contacts: z.boolean().default(false).describe('Somente conversas individuais'),
         only_unread: z.boolean().default(false).describe('Somente conversas com mensagens não lidas'),
-        limit: z.number().int().min(1).max(100).default(20),
+        limit: z.number().int().min(1).max(100).default(20).describe('Quantidade por página (por instância)'),
         offset: z.number().int().min(0).default(0),
       },
       annotations: READ,
     },
-    wrap(async ({ search, only_groups, only_contacts, only_unread, limit, offset }) => {
+    wrap(async ({ search, instance, only_groups, only_contacts, only_unread, limit, offset }) => {
       const filters = { sort: '-wa_lastMsgTimestamp', limit, offset, compact: true };
       if (only_groups) filters.wa_isGroup = true;
       else if (only_contacts) filters.wa_isGroup = false;
       if (only_unread) filters.wa_unreadCount = '>0';
       if (search) filters.wa_name = `~${search}`;
-      const r = await uazapi.findChats(filters);
-      return clean({
-        chats: (r?.chats || []).map(formatChat),
-        total: r?.pagination?.totalRecords,
-        hasMore: r?.pagination?.hasMore,
-        nextOffset: r?.pagination?.hasMore ? r.pagination.nextOffset : undefined,
-      });
+      const results = await across(instance, (c) => c.findChats(filters));
+      const chats = [];
+      const pages = [];
+      for (const { inst, data, error } of results) {
+        if (error) {
+          pages.push({ instance: inst.name, error });
+          continue;
+        }
+        for (const c of data?.chats || []) chats.push({ instance: inst.name, ...formatChat(c), _ts: Number(c.wa_lastMsgTimestamp || 0) });
+        const p = data?.pagination || {};
+        pages.push(clean({ instance: inst.name, total: p.totalRecords, hasMore: p.hasMore, nextOffset: p.hasMore ? p.nextOffset : undefined }));
+      }
+      chats.sort((a, b) => b._ts - a._ts);
+      return { chats: chats.map(({ _ts, ...c }) => c), pagination: pages };
     }),
   );
 
@@ -264,19 +318,22 @@ export function createMcpServer({ uazapi, allowSend }) {
         'Lê as mensagens de um grupo ou conversa, das mais antigas para as mais recentes dentro da página. offset=0 traz as mais recentes; use nextOffset para voltar no histórico.',
       inputSchema: {
         chat_id: z.string().describe('Id do grupo (…@g.us) ou do contato (número com DDI ou …@s.whatsapp.net)'),
+        instance: instanceParam,
         limit: z.number().int().min(1).max(200).default(30).describe('Quantidade de mensagens'),
         offset: z.number().int().min(0).default(0).describe('0 = mais recentes'),
       },
       annotations: READ,
     },
-    wrap(async ({ chat_id, limit, offset }) => {
+    wrap(async ({ chat_id, instance, limit, offset }) => {
+      const inst = await registry.get(instance);
       const chatid = toChatId(chat_id);
-      const r = await uazapi.findMessages({ chatid, limit, offset });
+      const r = await inst.client.findMessages({ chatid, limit, offset });
       const messages = (r?.messages || [])
         .slice()
         .sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))
         .map(formatMessage);
       return clean({
+        instance: inst.name,
         chat: chatid,
         count: messages.length,
         messages,
@@ -293,11 +350,13 @@ export function createMcpServer({ uazapi, allowSend }) {
       description: 'Obtém o link para baixar a mídia (imagem, áudio, vídeo, documento) de uma mensagem.',
       inputSchema: {
         message_id: z.string().describe('Id da mensagem (campo "id" retornado por read_messages)'),
+        instance: instanceParam,
       },
       annotations: READ,
     },
-    wrap(async ({ message_id }) => {
-      const r = await uazapi.download({ id: message_id });
+    wrap(async ({ message_id, instance }) => {
+      const inst = await registry.get(instance);
+      const r = await inst.client.download({ id: message_id });
       return clean({ fileURL: r?.fileURL, mimetype: r?.mimetype, transcription: r?.transcription });
     }),
   );
@@ -308,21 +367,23 @@ export function createMcpServer({ uazapi, allowSend }) {
       {
         title: 'Enviar mensagem',
         description:
-          'Envia uma mensagem de texto para um grupo ou contato do WhatsApp. Pode responder (citar) uma mensagem específica. ' +
+          'Envia uma mensagem de texto para um grupo ou contato do WhatsApp, pela instância indicada. Pode responder (citar) uma mensagem específica. ' +
           'Mostre o texto ao usuário e confirme antes de enviar. Em grupos, "@5511999999999" no texto vira menção.',
         inputSchema: {
           chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
           text: z.string().min(1).max(4096).describe('Texto da mensagem (aceita *negrito*, _itálico_, ~riscado~)'),
+          instance: instanceParam,
           reply_to_message_id: z.string().optional().describe('Id da mensagem a ser respondida/citada'),
           mentions: z.string().optional().describe('Números para mencionar, separados por vírgula, ou "all" para todos do grupo'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
-      wrap(async ({ chat_id, text, reply_to_message_id, mentions }) => {
-        const r = await uazapi.sendText(
+      wrap(async ({ chat_id, text, instance, reply_to_message_id, mentions }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.sendText(
           clean({ number: toChatId(chat_id), text, replyid: reply_to_message_id, mentions, linkPreview: true }),
         );
-        return clean({ sent: true, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status });
+        return clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status });
       }),
     );
 
@@ -335,12 +396,14 @@ export function createMcpServer({ uazapi, allowSend }) {
           chat_id: z.string().describe('Id do grupo ou contato onde está a mensagem'),
           message_id: z.string().describe('Id da mensagem'),
           emoji: z.string().max(16).describe('Emoji da reação, ex.: 👍. Vazio remove.'),
+          instance: instanceParam,
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       },
-      wrap(async ({ chat_id, message_id, emoji }) => {
-        await uazapi.react({ number: toChatId(chat_id), id: message_id, text: emoji });
-        return { reacted: true, message_id, emoji };
+      wrap(async ({ chat_id, message_id, emoji, instance }) => {
+        const inst = await registry.get(instance);
+        await inst.client.react({ number: toChatId(chat_id), id: message_id, text: emoji });
+        return { reacted: true, instance: inst.name, message_id, emoji };
       }),
     );
 
@@ -351,12 +414,14 @@ export function createMcpServer({ uazapi, allowSend }) {
         description: 'Marca uma ou mais mensagens como lidas no WhatsApp.',
         inputSchema: {
           message_ids: z.array(z.string()).min(1).max(100).describe('Ids das mensagens'),
+          instance: instanceParam,
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       },
-      wrap(async ({ message_ids }) => {
-        await uazapi.markRead(message_ids);
-        return { markedAsRead: message_ids.length };
+      wrap(async ({ message_ids, instance }) => {
+        const inst = await registry.get(instance);
+        await inst.client.markRead(message_ids);
+        return { instance: inst.name, markedAsRead: message_ids.length };
       }),
     );
   }

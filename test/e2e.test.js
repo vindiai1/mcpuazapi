@@ -7,7 +7,9 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
 const PASSWORD = crypto.randomBytes(12).toString('hex');
-const INSTANCE_TOKEN = crypto.randomUUID();
+const ADMIN_TOKEN = crypto.randomUUID();
+const TOKENS = { 'denis vindi': crypto.randomUUID(), 'denis paraguay': crypto.randomUUID(), outra: crypto.randomUUID() };
+const nameByToken = Object.fromEntries(Object.entries(TOKENS).map(([n, t]) => [t, n]));
 const PORT = 18000 + Math.floor(Math.random() * 1000);
 const BASE = `http://127.0.0.1:${PORT}`;
 const REDIRECT = 'http://localhost:9999/callback';
@@ -19,11 +21,16 @@ before(async () => {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
-      calls.push({ method: req.method, url: req.url, token: req.headers.token, body: body ? JSON.parse(body) : null });
-      if (req.headers.token !== INSTANCE_TOKEN) return res.writeHead(401).end('{"error":"bad token"}');
       const json = (o) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(o));
-      if (req.url === '/instance/status') return json({ instance: { status: 'connected', name: 'teste', token: 'NAO-VAZAR' }, status: { connected: true, loggedIn: true } });
-      if (req.url === '/group/list') return json({ groups: [{ JID: '120363000000000001@g.us', Name: 'Equipe', Participants: null }], pagination: { totalRecords: 1, hasMore: false } });
+      if (req.url === '/instance/all') {
+        if (req.headers.admintoken !== ADMIN_TOKEN) return res.writeHead(401).end('{"error":"bad admin token"}');
+        return json(Object.entries(TOKENS).map(([name, token]) => ({ name, token, status: 'connected', profileName: name.toUpperCase() })));
+      }
+      const inst = nameByToken[req.headers.token];
+      calls.push({ method: req.method, url: req.url, inst, admintoken: req.headers.admintoken, body: body ? JSON.parse(body) : null });
+      if (!inst) return res.writeHead(401).end('{"error":"Invalid token."}');
+      if (req.url === '/instance/status') return json({ instance: { status: 'connected', name: inst, token: 'NAO-VAZAR' }, status: { connected: true, loggedIn: true } });
+      if (req.url === '/group/list') return json({ groups: [{ JID: inst === 'denis vindi' ? '120363000000000001@g.us' : '120363000000000002@g.us', Name: `Equipe ${inst}`, Participants: null }], pagination: { totalRecords: 1, hasMore: false } });
       if (req.url === '/group/info') return json({ JID: '120363000000000001@g.us', Name: 'Equipe', Participants: [{ JID: '1@lid', PhoneNumber: '5511999999999@s.whatsapp.net', DisplayName: 'Ana', IsAdmin: true }, { JID: '2@lid', DisplayName: 'Beto' }] });
       if (req.url === '/message/find') return json({ messages: [{ messageid: 'B', chatid: '120363000000000001@g.us', senderName: 'Beto', text: 'segunda', messageTimestamp: 1765000100000, fromMe: false, isGroup: true }, { messageid: 'A', senderName: 'Ana', text: 'primeira', messageTimestamp: 1765000000000, fromMe: false, isGroup: true }], pagination: { hasMore: false } });
       if (req.url === '/send/text') return json({ messageid: 'NEW1', chatid: body && JSON.parse(body).number, status: 'Pending' });
@@ -36,7 +43,8 @@ before(async () => {
       PATH: process.env.PATH,
       PORT: String(PORT),
       UAZAPI_URL: `http://127.0.0.1:${mock.address().port}`,
-      UAZAPI_TOKEN: INSTANCE_TOKEN,
+      UAZAPI_ADMIN_TOKEN: ADMIN_TOKEN,
+      UAZAPI_INSTANCES: 'denis vindi, denis paraguay',
       LOGIN_PASSWORD: PASSWORD,
       AUTH_SECRET: crypto.randomBytes(32).toString('hex'),
     },
@@ -127,23 +135,32 @@ test('fluxo completo', async () => {
   };
 
   const status = await call('whatsapp_status', {});
-  assert.equal(status.connected, true);
+  assert.deepEqual(status.instances.map((i) => i.instance).sort(), ['denis paraguay', 'denis vindi'], 'só as instâncias liberadas');
   assert.ok(!JSON.stringify(status).includes('NAO-VAZAR'), 'token da instância não pode vazar');
 
   const groups = await call('list_groups', { search: 'Equ' });
-  assert.equal(groups.groups[0].name, 'Equipe');
+  assert.equal(groups.groups.length, 2, 'busca em todas as instâncias');
+  const vindiGroup = groups.groups.find((g) => g.instance === 'denis vindi');
+  assert.equal(vindiGroup.name, 'Equipe denis vindi');
 
-  const members = await call('list_group_members', { group_id: '120363000000000001@g.us', admins_only: true });
+  const onlyPy = await call('list_groups', { instance: 'paraguay' });
+  assert.deepEqual(onlyPy.groups.map((g) => g.instance), ['denis paraguay'], 'nome parcial da instância');
+
+  const noInst = await rpc(token, 'tools/call', { name: 'read_messages', arguments: { chat_id: '120363000000000001' } });
+  assert.ok(noInst.isError && /Informe o parâmetro "instance"/.test(noInst.content[0].text));
+
+  const members = await call('list_group_members', { group_id: vindiGroup.id, instance: 'denis vindi', admins_only: true });
   assert.deepEqual(members.members.map((m) => m.name), ['Ana']);
   assert.equal(members.members[0].phone, '5511999999999');
 
-  const msgs = await call('read_messages', { chat_id: '120363000000000001', limit: 10 });
+  const msgs = await call('read_messages', { chat_id: '120363000000000001', instance: 'Denis Vindi', limit: 10 });
   assert.equal(msgs.chat, '120363000000000001@g.us');
   assert.deepEqual(msgs.messages.map((m) => m.text), ['primeira', 'segunda']);
 
-  const sent = await call('send_message', { chat_id: '120363000000000001@g.us', text: 'oi', reply_to_message_id: 'B' });
+  const sent = await call('send_message', { chat_id: '120363000000000001@g.us', text: 'oi', reply_to_message_id: 'B', instance: 'vindi' });
   assert.equal(sent.id, 'NEW1');
   const sendCall = calls.find((c) => c.url === '/send/text');
-  assert.deepEqual({ n: sendCall.body.number, t: sendCall.body.text, r: sendCall.body.replyid }, { n: '120363000000000001@g.us', t: 'oi', r: 'B' });
-  assert.ok(calls.every((c) => c.token === INSTANCE_TOKEN));
+  assert.deepEqual({ i: sendCall.inst, n: sendCall.body.number, t: sendCall.body.text, r: sendCall.body.replyid }, { i: 'denis vindi', n: '120363000000000001@g.us', t: 'oi', r: 'B' });
+  assert.ok(calls.every((c) => c.inst !== 'outra'), 'instância não liberada nunca é usada');
+  assert.ok(calls.every((c) => !c.admintoken), 'admin token só é usado em /instance/all');
 });
