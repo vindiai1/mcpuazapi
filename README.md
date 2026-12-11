@@ -1,0 +1,65 @@
+# mcpuazapi — WhatsApp (uazapi) como conector do Claude
+
+Servidor MCP remoto (Streamable HTTP) com login OAuth 2.1, para usar como
+**conector personalizado** no Claude. Permite ler e listar grupos, membros e
+mensagens do WhatsApp e responder neles, via [uazapiGO](https://uazapi.com).
+
+## Ferramentas
+
+| Ferramenta | O que faz |
+|---|---|
+| `whatsapp_status` | Mostra se a instância está conectada e o número em uso |
+| `list_groups` | Lista/busca grupos (paginado) |
+| `get_group` | Detalhes de um grupo (descrição, configurações, nº de membros) |
+| `list_group_members` | Membros do grupo com nome, telefone e papel (admin/membro) |
+| `list_chats` | Conversas recentes (grupos/contatos, filtro de não lidas) |
+| `read_messages` | Lê mensagens de um grupo ou conversa (paginado) |
+| `get_media_link` | Link para baixar a mídia de uma mensagem |
+| `send_message` | Envia texto para grupo/contato, podendo citar uma mensagem e mencionar pessoas |
+| `react_to_message` | Reage com emoji |
+| `mark_as_read` | Marca mensagens como lidas |
+
+Com `ALLOW_SEND=false` as três últimas ficam desativadas (somente leitura).
+
+## Segurança
+
+- **Nenhum segredo fica no código.** Tudo vem de variáveis de ambiente (veja `.env.example`).
+- Login OAuth com senha (`LOGIN_PASSWORD`), PKCE S256 obrigatório, limite de 10 tentativas erradas por IP a cada 15 min.
+- Tokens assinados com HMAC (`AUTH_SECRET`), sem banco de dados. Access token de 1h, refresh de 90 dias.
+- **Trocar `LOGIN_PASSWORD` ou `AUTH_SECRET` derruba todas as sessões conectadas.**
+- Só aceita redirect para `claude.ai`, `claude.com` e `localhost` (ajustável em `ALLOWED_REDIRECT_HOSTS`).
+- O token da uazapi nunca é enviado ao Claude: fica só no servidor.
+
+## Variáveis de ambiente
+
+| Variável | Obrigatória | Descrição |
+|---|---|---|
+| `UAZAPI_URL` | sim | URL da sua instância, ex.: `https://SEU-SUBDOMINIO.uazapi.com` |
+| `UAZAPI_TOKEN` | sim | Token da instância (header `token`) |
+| `LOGIN_PASSWORD` | sim | Senha da tela de login (mín. 12 caracteres) |
+| `AUTH_SECRET` | sim | Segredo aleatório, mín. 32 caracteres |
+| `PUBLIC_URL` | não | URL pública; na Railway usa `RAILWAY_PUBLIC_DOMAIN` automaticamente |
+| `ALLOW_SEND` | não | `false` para somente leitura |
+| `TIMEZONE` | não | Fuso dos horários exibidos (padrão `America/Sao_Paulo`) |
+
+## Deploy na Railway
+
+1. Crie um serviço a partir deste repositório.
+2. Configure as variáveis acima em **Variables** do serviço.
+3. Gere um domínio público (Settings → Networking → Generate Domain).
+4. Teste: `https://SEU-DOMINIO/health` deve responder `{"ok":true}`.
+
+## Conectar no Claude
+
+1. Claude → **Configurações → Conectores → Adicionar conector personalizado**.
+2. URL: `https://SEU-DOMINIO/mcp`
+3. Clique em **Conectar**, digite a senha (`LOGIN_PASSWORD`) e autorize.
+
+## Rodar localmente
+
+```bash
+npm install
+cp .env.example .env   # preencha os valores
+node --env-file=.env src/server.js
+npm test               # teste ponta a ponta com uazapi simulada
+```

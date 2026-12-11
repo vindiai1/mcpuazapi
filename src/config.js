@@ -1,0 +1,46 @@
+// Configuração lida SOMENTE de variáveis de ambiente. Nenhum segredo fica no código.
+
+function required(name) {
+  const value = process.env[name];
+  if (!value || !value.trim()) {
+    throw new Error(`Variável de ambiente obrigatória ausente: ${name}`);
+  }
+  return value.trim();
+}
+
+function optional(name, fallback) {
+  const value = process.env[name];
+  return value && value.trim() ? value.trim() : fallback;
+}
+
+export function loadConfig() {
+  const railwayDomain = optional('RAILWAY_PUBLIC_DOMAIN', '');
+  const publicUrl = optional('PUBLIC_URL', railwayDomain ? `https://${railwayDomain}` : '');
+
+  const authSecret = required('AUTH_SECRET');
+  if (authSecret.length < 32) {
+    throw new Error('AUTH_SECRET precisa ter pelo menos 32 caracteres (use um valor aleatório).');
+  }
+  const loginPassword = required('LOGIN_PASSWORD');
+  if (loginPassword.length < 12) {
+    throw new Error('LOGIN_PASSWORD precisa ter pelo menos 12 caracteres.');
+  }
+
+  return {
+    port: Number(optional('PORT', '8080')),
+    publicUrl: publicUrl.replace(/\/+$/, ''),
+    uazapiUrl: required('UAZAPI_URL').replace(/\/+$/, ''),
+    uazapiToken: required('UAZAPI_TOKEN'),
+    loginPassword,
+    authSecret,
+    accessTokenTtl: Number(optional('ACCESS_TOKEN_TTL_SECONDS', String(60 * 60))), // 1h
+    refreshTokenTtl: Number(optional('REFRESH_TOKEN_TTL_SECONDS', String(60 * 60 * 24 * 90))), // 90 dias
+    // Lista opcional (separada por vírgula) de hosts permitidos como redirect_uri no OAuth.
+    allowedRedirectHosts: optional('ALLOWED_REDIRECT_HOSTS', 'claude.ai,claude.com,localhost,127.0.0.1')
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean),
+    // Se "false", o servidor só lê (a ferramenta de envio fica desativada).
+    allowSend: optional('ALLOW_SEND', 'true').toLowerCase() !== 'false',
+  };
+}

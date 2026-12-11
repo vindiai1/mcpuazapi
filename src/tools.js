@@ -1,0 +1,365 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+
+const TZ = process.env.TIMEZONE || 'America/Sao_Paulo';
+
+function fmtTime(ms) {
+  if (!ms) return undefined;
+  const n = Number(ms);
+  const date = new Date(n < 1e12 ? n * 1000 : n); // aceita segundos ou milissegundos
+  if (Number.isNaN(date.getTime())) return undefined;
+  return date.toLocaleString('sv-SE', { timeZone: TZ }).replace(' ', 'T') + ` (${TZ})`;
+}
+
+// Normaliza o identificador do chat para o formato JID aceito pela uazapi.
+export function toChatId(input) {
+  const raw = String(input || '').trim();
+  if (raw.includes('@')) return raw;
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return raw;
+  // IDs de grupo modernos começam com 120363 e têm 18+ dígitos; os antigos têm formato "numero-timestamp".
+  if (/^\d+-\d+$/.test(raw) || (digits.startsWith('120363') && digits.length >= 18)) return `${digits.length === raw.length ? digits : raw}@g.us`;
+  return `${digits}@s.whatsapp.net`;
+}
+
+function clean(obj) {
+  if (Array.isArray(obj)) return obj.map(clean);
+  if (obj && typeof obj === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0)) continue;
+      out[k] = clean(v);
+    }
+    return out;
+  }
+  return obj;
+}
+
+function formatGroupSummary(g) {
+  return clean({
+    id: g.JID,
+    name: g.Name,
+    description: g.Topic ? String(g.Topic).slice(0, 300) : undefined,
+    members: Array.isArray(g.Participants) ? g.Participants.length : undefined,
+    isCommunity: g.IsParent || undefined,
+    community: g.parent_community?.name,
+    onlyAdminsCanSend: g.IsAnnounce || undefined,
+    iAmAdmin: g.OwnerIsAdmin || undefined,
+    canSend: g.OwnerCanSendMessage,
+  });
+}
+
+function formatMember(p) {
+  const phone = p.PhoneNumber ? String(p.PhoneNumber).split('@')[0] : undefined;
+  return clean({
+    id: p.JID,
+    name: p.DisplayName,
+    phone,
+    lid: p.LID,
+    role: p.IsSuperAdmin ? 'superadmin' : p.IsAdmin ? 'admin' : 'member',
+  });
+}
+
+function messageText(m) {
+  if (m.text) return m.text;
+  const c = m.content;
+  if (c && typeof c === 'object') return c.text || c.caption || c.conversation || c.Text || c.Caption || undefined;
+  if (typeof c === 'string' && c.length < 2000 && !c.trim().startsWith('{')) return c;
+  return undefined;
+}
+
+function formatMessage(m) {
+  return clean({
+    id: m.messageid || m.id,
+    chat: m.chatid,
+    time: fmtTime(m.messageTimestamp),
+    from: m.fromMe ? 'eu' : m.senderName || m.sender,
+    senderId: m.fromMe ? undefined : m.sender,
+    type: m.messageType,
+    text: messageText(m),
+    replyTo: m.quoted || undefined,
+    reactionTo: m.reaction || undefined,
+    edited: m.edited ? true : undefined,
+    file: m.fileURL,
+    status: m.fromMe ? m.status : undefined,
+  });
+}
+
+function formatChat(c) {
+  return clean({
+    id: c.wa_chatid,
+    name: c.wa_name || c.name || c.wa_contactName,
+    isGroup: c.wa_isGroup,
+    unread: c.wa_unreadCount || undefined,
+    lastMessageTime: fmtTime(c.wa_lastMsgTimestamp),
+    lastMessageType: c.wa_lastMessageType,
+    lastMessageSender: c.wa_lastMessageSender,
+    lastMessage: c.wa_lastMessageTextVote ? String(c.wa_lastMessageTextVote).slice(0, 200) : undefined,
+    archived: c.wa_archived || undefined,
+  });
+}
+
+const ok = (data) => ({ content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] });
+const fail = (err) => ({ isError: true, content: [{ type: 'text', text: `Erro: ${err?.message || err}` }] });
+
+function wrap(fn) {
+  return async (args) => {
+    try {
+      return ok(await fn(args));
+    } catch (err) {
+      console.error('[tool] erro:', err?.message || err);
+      return fail(err);
+    }
+  };
+}
+
+const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+
+export function createMcpServer({ uazapi, allowSend }) {
+  const server = new McpServer(
+    { name: 'whatsapp-uazapi', version: '1.0.0' },
+    {
+      instructions:
+        'Acesso ao WhatsApp via uazapi. Para achar um grupo use list_groups (busca por nome); para conversas recentes use list_chats. ' +
+        'Leia mensagens com read_messages usando o id do chat (ex.: 120363...@g.us ou 5511999999999@s.whatsapp.net). ' +
+        'Antes de enviar qualquer mensagem com send_message, mostre o texto ao usuário e confirme o destino.',
+    },
+  );
+
+  server.registerTool(
+    'whatsapp_status',
+    {
+      title: 'Status da conexão do WhatsApp',
+      description: 'Mostra se a instância da uazapi está conectada ao WhatsApp e qual número está em uso.',
+      inputSchema: {},
+      annotations: READ,
+    },
+    wrap(async () => {
+      const s = await uazapi.status();
+      const inst = s?.instance || {};
+      return clean({
+        connected: s?.status?.connected ?? inst.status === 'connected',
+        loggedIn: s?.status?.loggedIn,
+        status: inst.status,
+        name: inst.name,
+        profileName: inst.profileName,
+        number: (s?.status?.jid?.user || inst.owner || '').toString() || undefined,
+        isBusiness: inst.isBusiness,
+      });
+    }),
+  );
+
+  server.registerTool(
+    'list_groups',
+    {
+      title: 'Listar grupos',
+      description: 'Lista os grupos do WhatsApp em que a conta participa, com busca opcional por nome, descrição ou id. Use o "id" retornado nas outras ferramentas.',
+      inputSchema: {
+        search: z.string().optional().describe('Trecho do nome do grupo (ou id) para filtrar'),
+        limit: z.number().int().min(1).max(200).default(50).describe('Quantidade por página'),
+        offset: z.number().int().min(0).default(0).describe('Deslocamento para paginação (use nextOffset)'),
+        refresh: z.boolean().default(false).describe('Força atualizar a lista direto do WhatsApp (mais lento; use só se faltar algum grupo)'),
+      },
+      annotations: READ,
+    },
+    wrap(async ({ search, limit, offset, refresh }) => {
+      const r = await uazapi.listGroups({ search, limit, offset, force: refresh });
+      const groups = (r?.groups || []).map(formatGroupSummary);
+      return clean({ groups, total: r?.pagination?.totalRecords, hasMore: r?.pagination?.hasMore, nextOffset: r?.pagination?.hasMore ? r.pagination.nextOffset : undefined });
+    }),
+  );
+
+  server.registerTool(
+    'get_group',
+    {
+      title: 'Detalhes do grupo',
+      description: 'Mostra os detalhes de um grupo: nome, descrição, configurações, data de criação e quantidade de membros/admins.',
+      inputSchema: {
+        group_id: z.string().describe('Id do grupo (ex.: 120363153742561022@g.us)'),
+      },
+      annotations: READ,
+    },
+    wrap(async ({ group_id }) => {
+      const g = await uazapi.groupInfo(toChatId(group_id));
+      const members = Array.isArray(g?.Participants) ? g.Participants : [];
+      return clean({
+        id: g.JID,
+        name: g.Name,
+        description: g.Topic,
+        createdAt: g.GroupCreated,
+        owner: g.OwnerPN || g.OwnerJID,
+        memberCount: members.length,
+        adminCount: members.filter((p) => p.IsAdmin || p.IsSuperAdmin).length,
+        onlyAdminsCanSend: g.IsAnnounce,
+        onlyAdminsCanEditInfo: g.IsLocked,
+        disappearingMessagesSeconds: g.IsEphemeral ? g.DisappearingTimer : undefined,
+        community: g.parent_community?.name || g.LinkedParentJID,
+        isCommunity: g.IsParent || undefined,
+        iAmAdmin: g.OwnerIsAdmin || false,
+        canSend: g.OwnerCanSendMessage,
+      });
+    }),
+  );
+
+  server.registerTool(
+    'list_group_members',
+    {
+      title: 'Listar membros do grupo',
+      description: 'Lista os membros de um grupo com nome, telefone (quando disponível) e papel (admin/membro).',
+      inputSchema: {
+        group_id: z.string().describe('Id do grupo (ex.: 120363153742561022@g.us)'),
+        admins_only: z.boolean().default(false).describe('Retornar só administradores'),
+        search: z.string().optional().describe('Filtrar por trecho do nome ou telefone'),
+      },
+      annotations: READ,
+    },
+    wrap(async ({ group_id, admins_only, search }) => {
+      const g = await uazapi.groupInfo(toChatId(group_id));
+      let members = (Array.isArray(g?.Participants) ? g.Participants : []).map(formatMember);
+      if (admins_only) members = members.filter((m) => m.role !== 'member');
+      if (search) {
+        const q = search.toLowerCase();
+        members = members.filter((m) => `${m.name || ''} ${m.phone || ''} ${m.id || ''}`.toLowerCase().includes(q));
+      }
+      return { group: g?.Name, total: members.length, members };
+    }),
+  );
+
+  server.registerTool(
+    'list_chats',
+    {
+      title: 'Listar conversas',
+      description: 'Lista as conversas (grupos e contatos) ordenadas pela mensagem mais recente. Bom para ver o que chegou de novo.',
+      inputSchema: {
+        search: z.string().optional().describe('Trecho do nome do contato/grupo'),
+        only_groups: z.boolean().default(false).describe('Somente grupos'),
+        only_contacts: z.boolean().default(false).describe('Somente conversas individuais'),
+        only_unread: z.boolean().default(false).describe('Somente conversas com mensagens não lidas'),
+        limit: z.number().int().min(1).max(100).default(20),
+        offset: z.number().int().min(0).default(0),
+      },
+      annotations: READ,
+    },
+    wrap(async ({ search, only_groups, only_contacts, only_unread, limit, offset }) => {
+      const filters = { sort: '-wa_lastMsgTimestamp', limit, offset, compact: true };
+      if (only_groups) filters.wa_isGroup = true;
+      else if (only_contacts) filters.wa_isGroup = false;
+      if (only_unread) filters.wa_unreadCount = '>0';
+      if (search) filters.wa_name = `~${search}`;
+      const r = await uazapi.findChats(filters);
+      return clean({
+        chats: (r?.chats || []).map(formatChat),
+        total: r?.pagination?.totalRecords,
+        hasMore: r?.pagination?.hasMore,
+        nextOffset: r?.pagination?.hasMore ? r.pagination.nextOffset : undefined,
+      });
+    }),
+  );
+
+  server.registerTool(
+    'read_messages',
+    {
+      title: 'Ler mensagens',
+      description:
+        'Lê as mensagens de um grupo ou conversa, das mais antigas para as mais recentes dentro da página. offset=0 traz as mais recentes; use nextOffset para voltar no histórico.',
+      inputSchema: {
+        chat_id: z.string().describe('Id do grupo (…@g.us) ou do contato (número com DDI ou …@s.whatsapp.net)'),
+        limit: z.number().int().min(1).max(200).default(30).describe('Quantidade de mensagens'),
+        offset: z.number().int().min(0).default(0).describe('0 = mais recentes'),
+      },
+      annotations: READ,
+    },
+    wrap(async ({ chat_id, limit, offset }) => {
+      const chatid = toChatId(chat_id);
+      const r = await uazapi.findMessages({ chatid, limit, offset });
+      const messages = (r?.messages || [])
+        .slice()
+        .sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))
+        .map(formatMessage);
+      return clean({
+        chat: chatid,
+        count: messages.length,
+        messages,
+        hasMore: r?.pagination?.hasMore,
+        nextOffset: r?.pagination?.hasMore ? r.pagination.nextOffset : undefined,
+      });
+    }),
+  );
+
+  server.registerTool(
+    'get_media_link',
+    {
+      title: 'Link da mídia de uma mensagem',
+      description: 'Obtém o link para baixar a mídia (imagem, áudio, vídeo, documento) de uma mensagem.',
+      inputSchema: {
+        message_id: z.string().describe('Id da mensagem (campo "id" retornado por read_messages)'),
+      },
+      annotations: READ,
+    },
+    wrap(async ({ message_id }) => {
+      const r = await uazapi.download({ id: message_id });
+      return clean({ fileURL: r?.fileURL, mimetype: r?.mimetype, transcription: r?.transcription });
+    }),
+  );
+
+  if (allowSend) {
+    server.registerTool(
+      'send_message',
+      {
+        title: 'Enviar mensagem',
+        description:
+          'Envia uma mensagem de texto para um grupo ou contato do WhatsApp. Pode responder (citar) uma mensagem específica. ' +
+          'Mostre o texto ao usuário e confirme antes de enviar. Em grupos, "@5511999999999" no texto vira menção.',
+        inputSchema: {
+          chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
+          text: z.string().min(1).max(4096).describe('Texto da mensagem (aceita *negrito*, _itálico_, ~riscado~)'),
+          reply_to_message_id: z.string().optional().describe('Id da mensagem a ser respondida/citada'),
+          mentions: z.string().optional().describe('Números para mencionar, separados por vírgula, ou "all" para todos do grupo'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      wrap(async ({ chat_id, text, reply_to_message_id, mentions }) => {
+        const r = await uazapi.sendText(
+          clean({ number: toChatId(chat_id), text, replyid: reply_to_message_id, mentions, linkPreview: true }),
+        );
+        return clean({ sent: true, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status });
+      }),
+    );
+
+    server.registerTool(
+      'react_to_message',
+      {
+        title: 'Reagir a mensagem',
+        description: 'Reage a uma mensagem com um emoji (ou remove a reação com emoji vazio).',
+        inputSchema: {
+          chat_id: z.string().describe('Id do grupo ou contato onde está a mensagem'),
+          message_id: z.string().describe('Id da mensagem'),
+          emoji: z.string().max(16).describe('Emoji da reação, ex.: 👍. Vazio remove.'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      },
+      wrap(async ({ chat_id, message_id, emoji }) => {
+        await uazapi.react({ number: toChatId(chat_id), id: message_id, text: emoji });
+        return { reacted: true, message_id, emoji };
+      }),
+    );
+
+    server.registerTool(
+      'mark_as_read',
+      {
+        title: 'Marcar como lidas',
+        description: 'Marca uma ou mais mensagens como lidas no WhatsApp.',
+        inputSchema: {
+          message_ids: z.array(z.string()).min(1).max(100).describe('Ids das mensagens'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      },
+      wrap(async ({ message_ids }) => {
+        await uazapi.markRead(message_ids);
+        return { markedAsRead: message_ids.length };
+      }),
+    );
+  }
+
+  return server;
+}

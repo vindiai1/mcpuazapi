@@ -1,0 +1,63 @@
+import express from 'express';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { loadConfig } from './config.js';
+import { createOAuth } from './oauth.js';
+import { createUazapiClient } from './uazapi.js';
+import { createMcpServer } from './tools.js';
+
+const config = loadConfig();
+const uazapi = createUazapiClient({ baseUrl: config.uazapiUrl, token: config.uazapiToken });
+const { router: oauthRouter, requireBearer } = createOAuth(config);
+
+const app = express();
+app.set('trust proxy', 1); // Railway fica atrás de um proxy HTTPS
+app.disable('x-powered-by');
+
+// CORS (clientes MCP baseados em navegador)
+app.use((req, res, next) => {
+  res.set({
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID',
+    'Access-Control-Expose-Headers': 'Mcp-Session-Id, WWW-Authenticate',
+  });
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+app.get('/', (_req, res) => {
+  res.type('text/plain').send('WhatsApp (uazapi) MCP server. Endpoint MCP: /mcp');
+});
+app.get('/health', (_req, res) => res.json({ ok: true }));
+
+app.use(oauthRouter);
+
+// Endpoint MCP (Streamable HTTP, modo sem sessão: um servidor por requisição).
+app.post('/mcp', requireBearer, express.json({ limit: '1mb' }), async (req, res) => {
+  const server = createMcpServer({ uazapi, allowSend: config.allowSend });
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  res.on('close', () => {
+    transport.close();
+    server.close();
+  });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error('[mcp] erro:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Erro interno' }, id: null });
+    }
+  }
+});
+
+const methodNotAllowed = (_req, res) =>
+  res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed.' }, id: null });
+app.get('/mcp', requireBearer, methodNotAllowed);
+app.delete('/mcp', requireBearer, methodNotAllowed);
+
+app.listen(config.port, () => {
+  console.log(`[server] ouvindo na porta ${config.port}`);
+  console.log(`[server] URL pública: ${config.publicUrl || '(derivada da requisição)'}`);
+  console.log(`[server] uazapi: ${config.uazapiUrl} | envio ${config.allowSend ? 'habilitado' : 'DESABILITADO'}`);
+});
