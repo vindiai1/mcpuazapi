@@ -119,3 +119,32 @@ OpenRouter o Whisper "turbo" (ou defina `TRANSCRIBE_MODEL`); se o OpenRouter nã
 Whisper, a transcrição fica desativada e o log lista as alternativas. As transcrições ficam em
 cache em `DATA_DIR/transcriptions.json` (cada áudio é transcrito uma vez só). `TRANSCRIBE_AUDIO=false`
 desliga a transcrição.
+
+## Imagens
+
+Com `OPENROUTER_API_KEY`, imagens (comprovantes, notas, prints de erro) são lidas por um modelo de
+visão do OpenRouter: `read_messages` devolve o conteúdo em `imageContent` e as sugestões usam esse
+conteúdo. O modelo é escolhido automaticamente (DeepSeek com visão, senão Gemini Flash, GPT mini ou
+Qwen VL) ou fixado em `VISION_MODEL`. Cache em `DATA_DIR/images.json`. `READ_IMAGES=false` desliga.
+
+## Alertas de pagamento
+
+Quando uma conversa monitorada traz dados para receber pagamento **novos ou diferentes** (chave
+PIX, conta/agência, carteira de cripto, IBAN, alias) ou frases como "mudamos a conta", o servidor
+cria um alerta na hora (texto) ou ao ler áudio/imagem, e a IA também pode marcar. `list_alerts`
+mostra os alertas (com "diferente do anterior" quando já havia outro dado na conversa);
+`dismiss_alert` encerra. A sugestão de resposta nunca repete os dados: se a IA tentar, ela é
+trocada por um pedido de confirmação por ligação. Alertas em `DATA_DIR/alerts.json`.
+
+## Menos ruído
+
+Listas automáticas de estoque/preço ("CONFERÊNCIA GERAL DE ESTOQUE", "LISTA DISPONÍVEL", tabelas
+com muitas linhas de preço) não geram sugestão e aparecem omitidas no contexto da IA. Frases extras:
+`NOISE_PATTERNS` (separadas por `|`).
+
+## Base de conhecimento
+
+`save_knowledge` / `list_knowledge` / `get_knowledge` / `delete_knowledge` guardam informações de
+cada cliente/sistema (ex.: GoldPrime, Vindi System) em `DATA_DIR/knowledge.json`. Cada entrada tem
+`match` (partes do nome do grupo/conversa, ids, ou `*`) e entra no contexto da IA nas conversas
+correspondentes. Não guarde senhas nem chaves ali.

@@ -68,6 +68,14 @@ export function loadConfig() {
     // Transcrição de áudios (OpenRouter, Whisper). Vazio = escolhe o Whisper turbo automaticamente.
     transcribeModel: optional('TRANSCRIBE_MODEL', ''),
     transcribeEnabled: optional('TRANSCRIBE_AUDIO', 'true').toLowerCase() !== 'false',
+    // Leitura de imagens (OpenRouter, modelo com visão). Vazio = escolhe automaticamente.
+    visionModel: optional('VISION_MODEL', ''),
+    readImages: optional('READ_IMAGES', 'true').toLowerCase() !== 'false',
+    // Frases extras que marcam uma mensagem como lista automática (ruído), separadas por "|"
+    noisePatterns: optional('NOISE_PATTERNS', '')
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean),
     // Se "false", o servidor só lê (a ferramenta de envio fica desativada).
     allowSend: optional('ALLOW_SEND', 'true').toLowerCase() !== 'false',
   };

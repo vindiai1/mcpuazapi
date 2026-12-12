@@ -1,0 +1,141 @@
+// Base de conhecimento por cliente/sistema/grupo e alertas de pagamento, em JSON no DATA_DIR.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+
+function jsonFile(dataDir, name, fallback) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const file = path.join(dataDir, name);
+  let data = fallback;
+  try {
+    data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    /* começa vazio */
+  }
+  return {
+    get: () => data,
+    set(v) {
+      data = v;
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2));
+      fs.renameSync(`${file}.tmp`, file);
+    },
+  };
+}
+
+// Entradas: { id, title, match: ["goldprime", "120363…@g.us", "*"], instance?, content, updatedAt }
+// Uma entrada vale para a conversa se algum termo de "match" aparecer no nome da conversa
+// (sem diferenciar maiúsculas/acentos), for igual ao id da conversa, ou for "*".
+export function createKnowledge(dataDir) {
+  const f = jsonFile(dataDir, 'knowledge.json', []);
+  const MAX_CONTEXT = 24000;
+
+  const applies = (e, { instance, chatId, chatName }) => {
+    if (e.instance && norm(e.instance) !== norm(instance)) return false;
+    return (e.match || []).some((t) => t === '*' || t === chatId || (norm(t) && norm(chatName).includes(norm(t))));
+  };
+
+  return {
+    list: () => f.get().map(({ content, ...rest }) => ({ ...rest, chars: content.length })),
+    get: (id) => f.get().find((e) => e.id === id) || null,
+    save({ id, title, match, instance, content }) {
+      const items = f.get();
+      const terms = (Array.isArray(match) ? match : String(match || '').split(',')).map((t) => t.trim()).filter(Boolean);
+      if (!terms.length) throw new Error('Informe pelo menos um termo em "match" (parte do nome do grupo/conversa, id da conversa ou "*").');
+      const now = new Date().toISOString();
+      let item = id ? items.find((e) => e.id === id) : null;
+      if (id && !item) throw new Error(`Não existe conhecimento com id "${id}".`);
+      if (item) Object.assign(item, { title, match: terms, instance: instance || undefined, content, updatedAt: now });
+      else {
+        item = { id: crypto.randomBytes(4).toString('hex'), title, match: terms, instance: instance || undefined, content, updatedAt: now };
+        items.push(item);
+      }
+      f.set(items);
+      return item;
+    },
+    remove(id) {
+      const items = f.get();
+      const next = items.filter((e) => e.id !== id);
+      if (next.length === items.length) return false;
+      f.set(next);
+      return true;
+    },
+    // Texto para a IA com as entradas que valem para a conversa (limitado em tamanho).
+    contextFor(chat) {
+      let out = '';
+      const used = [];
+      for (const e of f.get().filter((x) => applies(x, chat))) {
+        const block = `## ${e.title}\n${e.content.trim()}\n\n`;
+        if (out.length + block.length > MAX_CONTEXT) break;
+        out += block;
+        used.push(e.title);
+      }
+      return { text: out.trim(), used };
+    },
+  };
+}
+
+// Alertas de dados de pagamento (possível golpe). Guarda também os dados já vistos por conversa,
+// para dizer se um dado é novo ou diferente do anterior.
+export function createAlerts(dataDir) {
+  const f = jsonFile(dataDir, 'alerts.json', { alerts: [], known: {} });
+  const KEEP = 300;
+
+  return {
+    // Registra (uma vez por mensagem). Devolve o alerta criado ou null se já existia.
+    add({ instance, chatId, chatName, messageId, sender, text, identifiers = [], kinds = [], changeLanguage, source, reason }) {
+      const d = f.get();
+      if (messageId && d.alerts.some((a) => a.instance === instance && a.messageId === messageId)) return null;
+      const key = `${instance}|${chatId}`;
+      const known = d.known[key] || [];
+      const fresh = identifiers.filter((i) => !known.includes(i.key));
+      // dado já conhecido nesta conversa e sem linguagem de troca → não é novidade
+      if (identifiers.length && !fresh.length && !changeLanguage && source !== 'IA') return null;
+      const alert = {
+        id: crypto.randomBytes(4).toString('hex'),
+        status: 'open',
+        createdAt: new Date().toISOString(),
+        instance,
+        chatId,
+        chatName,
+        messageId,
+        sender,
+        excerpt: String(text || '').slice(0, 500),
+        data: identifiers.map((i) => `${i.kind}: ${i.value}`),
+        keys: identifiers.map((i) => i.key),
+        kinds,
+        differentFromPrevious: known.length > 0 && fresh.length > 0,
+        previous: known.length && fresh.length ? known.slice(-3) : undefined,
+        changeLanguage: Boolean(changeLanguage),
+        source,
+        reason,
+      };
+      d.known[key] = [...new Set([...known, ...identifiers.map((i) => i.key)])].slice(-20);
+      d.alerts.push(alert);
+      const open = d.alerts.filter((a) => a.status === 'open');
+      const closed = d.alerts.filter((a) => a.status !== 'open').slice(-KEEP);
+      d.alerts = [...closed, ...open].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      f.set(d);
+      return alert;
+    },
+    list({ status = 'open', limit = 30 } = {}) {
+      const all = f.get().alerts;
+      return (status === 'all' ? all : all.filter((a) => a.status === status)).slice(-limit).reverse();
+    },
+    openForChat: (instance, chatId) => f.get().alerts.filter((a) => a.status === 'open' && a.instance === instance && a.chatId === chatId),
+    dismiss(id, note) {
+      const d = f.get();
+      const a = d.alerts.find((x) => x.id === id);
+      if (!a) return null;
+      Object.assign(a, { status: 'dismissed', decidedAt: new Date().toISOString(), note });
+      f.set(d);
+      return a;
+    },
+    counts() {
+      const c = { open: 0, dismissed: 0 };
+      for (const a of f.get().alerts) c[a.status] = (c[a.status] || 0) + 1;
+      return c;
+    },
+  };
+}

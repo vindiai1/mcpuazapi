@@ -82,7 +82,7 @@ function callLabel(m) {
   return `${c?.isVideo ? 'chamada de vídeo' : 'ligação'} ${m.fromMe ? 'feita' : 'recebida'}${dur}`;
 }
 
-function formatMessage(m, transcription) {
+function formatMessage(m, transcription, imageDescription) {
   const isCall = /call/i.test(String(m.messageType || ''));
   return clean({
     id: m.messageid || m.id,
@@ -93,6 +93,7 @@ function formatMessage(m, transcription) {
     type: m.messageType,
     text: isCall ? callLabel(m) : messageText(m),
     transcription: transcription || undefined,
+    imageContent: imageDescription || undefined,
     replyTo: m.quoted || undefined,
     reactionTo: m.reaction || undefined,
     edited: m.edited ? true : undefined,
@@ -136,7 +137,7 @@ const instanceParam = z
   .optional()
   .describe('Nome da instância/número do WhatsApp (ex.: "denis vindi"). Veja whatsapp_status.');
 
-export function createMcpServer({ registry, allowSend, store, monitor, transcriber }) {
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.1.0' },
     {
@@ -147,7 +148,10 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         'Leia mensagens com read_messages usando o id do chat (ex.: 120363...@g.us ou 5511999999999@s.whatsapp.net). ' +
         'Antes de enviar qualquer mensagem com send_message, mostre o texto ao usuário e confirme o destino e a instância. ' +
         'Respostas sugeridas automaticamente pelo monitoramento ficam pendentes: liste com list_pending_replies, mostre cada uma ao usuário ' +
-        'e só chame approve_reply depois que ele aprovar explicitamente ("ok") ou ditar um texto editado; "não" = discard_reply.',
+        'e só chame approve_reply depois que ele aprovar explicitamente ("ok") ou ditar um texto editado; "não" = discard_reply. ' +
+        'Antes das sugestões, veja list_alerts: alertas de dados de pagamento novos/diferentes (possível golpe) devem ser mostrados primeiro, ' +
+        'com destaque; nunca confirme nem repita esses dados numa resposta. ' +
+        'A base de conhecimento (list_knowledge / save_knowledge) guarda informações de cada cliente/sistema usadas nas sugestões.',
     },
   );
 
@@ -334,7 +338,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       title: 'Ler mensagens',
       description:
         'Lê as mensagens de um grupo ou conversa, das mais antigas para as mais recentes dentro da página. offset=0 traz as mais recentes; use nextOffset para voltar no histórico. ' +
-        'Áudios vêm com o texto em "transcription"; ligações aparecem como mensagens do tipo call.',
+        'Áudios vêm com o texto em "transcription", imagens com o conteúdo lido em "imageContent"; ligações aparecem como mensagens do tipo call.',
       inputSchema: {
         chat_id: z.string().describe('Id do grupo (…@g.us) ou do contato (número com DDI ou …@s.whatsapp.net)'),
         instance: instanceParam,
@@ -344,16 +348,20 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           .boolean()
           .default(true)
           .describe('Transcrever os áudios (até 15 por chamada; ficam em cache, então ler de novo não custa nada)'),
+        read_images: z.boolean().default(true).describe('Ler o conteúdo das imagens (até 8 por chamada; com cache)'),
       },
       annotations: READ,
     },
-    wrap(async ({ chat_id, instance, limit, offset, transcribe_audio }) => {
+    wrap(async ({ chat_id, instance, limit, offset, transcribe_audio, read_images }) => {
       const inst = await registry.get(instance);
       const chatid = toChatId(chat_id);
       const r = await inst.client.findMessages({ chatid, limit, offset });
       const raw = (r?.messages || []).slice().sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0));
-      const transcripts = transcribe_audio && transcriber ? await transcriber.transcribeAll(inst, raw, 15) : new Map();
-      const messages = raw.map((m) => formatMessage(m, transcripts.get(m.messageid || m.id)));
+      const [transcripts, images] = await Promise.all([
+        transcribe_audio && transcriber ? transcriber.transcribeAll(inst, raw, 15) : new Map(),
+        read_images && vision ? vision.describeAll(inst, raw, 8, (m) => messageText(m) || '') : new Map(),
+      ]);
+      const messages = raw.map((m) => formatMessage(m, transcripts.get(m.messageid || m.id), images.get(m.messageid || m.id)));
       return clean({
         instance: inst.name,
         chat: chatid,
@@ -391,7 +399,9 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       chat: i.chatName || i.chatId,
       chatId: i.chatId,
       isGroup: i.isGroup,
+      alert: i.alert?.length ? `ALERTA DE PAGAMENTO nesta conversa (veja list_alerts: ${i.alert.join(', ')})` : undefined,
       important: i.important ? `IMPORTANTE: ${i.importantReason || 'contato importante'}` : undefined,
+      knowledgeUsed: i.knowledgeUsed,
       createdAt: fmtTime(Date.parse(i.createdAt)),
       summary: i.summary,
       suggestion: i.suggestion,
@@ -432,7 +442,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       },
       wrap(async ({ status, include_messages, limit }) => {
         // importantes primeiro (ex.: contatos com "Bilal" no nome), depois as mais recentes
-        const items = store.list({ status, limit }).sort((a, b) => Boolean(b.important) - Boolean(a.important));
+        const rank = (i) => (i.alert?.length ? 2 : 0) + (i.important ? 1 : 0);
+        const items = store.list({ status, limit }).sort((a, b) => rank(b) - rank(a));
         return { count: items.length, replies: items.map((i) => fmtPending(i, include_messages)) };
       }),
     );
@@ -453,6 +464,125 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         return { discarded: true, id };
       }),
     );
+
+    if (alerts) {
+      server.registerTool(
+        'list_alerts',
+        {
+          title: 'Alertas de pagamento',
+          description:
+            'Lista alertas de dados de pagamento novos ou diferentes (chave PIX, conta, carteira, alias) recebidos nas conversas monitoradas — possível golpe. ' +
+            'Mostre-os ao usuário com destaque, antes das sugestões. Nunca confirme os dados por mensagem: o certo é confirmar por ligação ou canal conhecido.',
+          inputSchema: {
+            status: z.enum(['open', 'dismissed', 'all']).default('open'),
+            limit: z.number().int().min(1).max(100).default(30),
+          },
+          annotations: READ,
+        },
+        wrap(async ({ status, limit }) => {
+          const list = alerts.list({ status, limit }).map((a) =>
+            clean({
+              id: a.id,
+              status: a.status,
+              when: fmtTime(Date.parse(a.createdAt)),
+              instance: a.instance,
+              chat: a.chatName || a.chatId,
+              chatId: a.chatId,
+              from: a.sender,
+              data: a.data?.length ? a.data : undefined,
+              differentFromPrevious: a.differentFromPrevious || undefined,
+              mentionsChange: a.changeLanguage || undefined,
+              source: a.source,
+              reason: a.reason || undefined,
+              message: a.excerpt,
+              note: a.note,
+            }),
+          );
+          return { count: list.length, alerts: list };
+        }),
+      );
+
+      server.registerTool(
+        'dismiss_alert',
+        {
+          title: 'Encerrar alerta de pagamento',
+          description: 'Marca um alerta de pagamento como verificado/encerrado (depois que o usuário confirmar que está tudo certo ou que já tratou).',
+          inputSchema: { id: z.string(), note: z.string().optional().describe('Observação (ex.: "confirmado por ligação")') },
+          annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        },
+        wrap(async ({ id, note }) => {
+          const a = alerts.dismiss(id, note);
+          if (!a) throw new Error(`Alerta ${id} não encontrado.`);
+          return { dismissed: true, id };
+        }),
+      );
+    }
+
+    if (knowledge) {
+      server.registerTool(
+        'list_knowledge',
+        {
+          title: 'Base de conhecimento',
+          description:
+            'Lista as entradas da base de conhecimento (informações de cada cliente/sistema, ex.: GoldPrime, Vindi System) que o monitoramento usa para sugerir respostas técnicas.',
+          inputSchema: {},
+          annotations: READ,
+        },
+        wrap(async () => ({ entries: knowledge.list() })),
+      );
+
+      server.registerTool(
+        'get_knowledge',
+        {
+          title: 'Ler entrada da base de conhecimento',
+          description: 'Mostra o conteúdo completo de uma entrada da base de conhecimento.',
+          inputSchema: { id: z.string() },
+          annotations: READ,
+        },
+        wrap(async ({ id }) => {
+          const e = knowledge.get(id);
+          if (!e) throw new Error(`Entrada ${id} não encontrada.`);
+          return e;
+        }),
+      );
+
+      server.registerTool(
+        'save_knowledge',
+        {
+          title: 'Salvar entrada na base de conhecimento',
+          description:
+            'Cria ou atualiza (com id) uma entrada de conhecimento. "match" diz em quais conversas ela vale: partes do nome do grupo/conversa ' +
+            '(ex.: ["goldprime"]), ids de conversa, ou ["*"] para todas. Escreva o conteúdo em texto/markdown: o que o sistema faz, telas, ' +
+            'erros comuns e como resolver, prazos e procedimentos. Não coloque senhas, tokens ou chaves.',
+          inputSchema: {
+            id: z.string().optional().describe('Id para atualizar uma entrada existente'),
+            title: z.string().min(2).max(120),
+            match: z.array(z.string()).min(1),
+            instance: z.string().optional().describe('Restringe a uma instância (opcional)'),
+            content: z.string().min(10).max(40000),
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+        },
+        wrap(async (args) => {
+          const e = knowledge.save(args);
+          return { saved: true, id: e.id, title: e.title, match: e.match };
+        }),
+      );
+
+      server.registerTool(
+        'delete_knowledge',
+        {
+          title: 'Apagar entrada da base de conhecimento',
+          description: 'Apaga uma entrada da base de conhecimento. Confirme com o usuário antes.',
+          inputSchema: { id: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+        },
+        wrap(async ({ id }) => {
+          if (!knowledge.remove(id)) throw new Error(`Entrada ${id} não encontrada.`);
+          return { deleted: true, id };
+        }),
+      );
+    }
 
     if (allowSend) {
       server.registerTool(

@@ -3,6 +3,7 @@
 // que fica PENDENTE até a usuária aprovar pelo Claude. Nada é enviado aqui.
 import crypto from 'node:crypto';
 import express from 'express';
+import { detectPayment, isNoise, repeatsIdentifiers } from './signals.js';
 
 const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
 const TZ = process.env.TIMEZONE || 'America/Sao_Paulo';
@@ -69,13 +70,18 @@ function callText(m) {
   return `[${c?.isVideo ? 'chamada de vídeo' : 'ligação'} ${m.fromMe ? 'feita por Denis' : 'recebida'}${dur}]`;
 }
 
-function msgLabel(m, transcription) {
+const NOISE_LABEL = '[lista automática de estoque/preços — omitida]';
+
+function msgLabel(m, { transcription, imageDescription, noisePatterns = [] } = {}) {
   const type = String(m.messageType || '');
   if (/call/i.test(type)) return callText(m);
   if (/audio|ptt/i.test(type)) return transcription ? `[áudio] "${transcription}"` : '[áudio sem transcrição]';
   const t = msgText(m);
-  if (t) return t;
-  if (/image/i.test(type)) return '[imagem]';
+  if (/image/i.test(type) && !/sticker/i.test(type)) {
+    const cap = t ? ` legenda: "${t}"` : '';
+    return imageDescription ? `[imagem${cap}] conteúdo: ${imageDescription.replace(/\s*\n\s*/g, ' | ')}` : `[imagem${cap}]`;
+  }
+  if (t) return isNoise(t, noisePatterns) ? NOISE_LABEL : t;
   if (/video/i.test(type)) return '[vídeo]';
   if (/document/i.test(type)) return '[documento]';
   if (/sticker/i.test(type)) return '[figurinha]';
@@ -83,14 +89,38 @@ function msgLabel(m, transcription) {
   return `[${type || 'mensagem'}]`;
 }
 
-export function createMonitor({ config, registry, store, suggest, transcriber }) {
+export function createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts }) {
+  const noisePatterns = config.noisePatterns || [];
   const rules = parseRules(config.monitorRules);
   const debounceMs = config.debounceSeconds * 1000;
   const timers = new Map(); // "inst|chat" -> timeout
   const seen = new Map(); // messageid -> ts (dedupe)
   const groupNames = new Map(); // "inst|chat" -> { name, at }
   const contactNames = new Map(); // "inst|chat" -> { names: [], at }
-  const stats = { received: 0, inScope: 0, generated: 0, noReply: 0, errors: 0, lastEventAt: null, lastError: null };
+  const stats = { received: 0, inScope: 0, generated: 0, noReply: 0, noise: 0, alerts: 0, blockedReplies: 0, errors: 0, lastEventAt: null, lastError: null };
+
+  // Alerta de dados de pagamento (possível golpe).
+  function raiseAlert(inst, chatId, chatNameText, m, text, source, pay, reason) {
+    if (!alerts) return null;
+    const a = alerts.add({
+      instance: inst.name,
+      chatId,
+      chatName: chatNameText,
+      messageId: m?.messageid || m?.id,
+      sender: m?.senderName || m?.sender,
+      text,
+      identifiers: pay?.identifiers || [],
+      kinds: pay?.kinds || [],
+      changeLanguage: pay?.changeLanguage,
+      source,
+      reason,
+    });
+    if (a) {
+      stats.alerts++;
+      console.warn(`[alerta] ${inst.name} "${chatNameText || chatId}": dados de pagamento ${a.differentFromPrevious ? 'DIFERENTES dos anteriores' : 'novos'} (${a.kinds.join(', ') || 'troca de dados'}; origem: ${source})`);
+    }
+    return a;
+  }
 
   setInterval(() => {
     const cutoff = Date.now() - 60 * 60 * 1000;
@@ -178,17 +208,29 @@ export function createMonitor({ config, registry, store, suggest, transcriber })
 
   const sortByTime = (list) => list.slice().sort((a, b) => tsMs(a.messageTimestamp) - tsMs(b.messageTimestamp));
 
-  async function toLines(inst, messages, maxAudios) {
-    const transcripts = transcriber ? await transcriber.transcribeAll(inst, messages, maxAudios) : new Map();
+  // Monta as linhas da conversa (com áudios transcritos e imagens lidas). Devolve também os
+  // textos de mídia, para a checagem de dados de pagamento.
+  async function toLinesFull(inst, messages, maxAudios, maxImages = maxAudios) {
+    const [transcripts, images] = await Promise.all([
+      transcriber && maxAudios ? transcriber.transcribeAll(inst, messages, maxAudios) : new Map(),
+      vision && maxImages ? vision.describeAll(inst, messages, maxImages, (m) => msgText(m)) : new Map(),
+    ]);
     const lines = [];
+    const media = [];
     for (const m of messages) {
-      const label = msgLabel(m, transcripts.get(m.messageid || m.id));
+      const id = m.messageid || m.id;
+      const transcription = transcripts.get(id);
+      const imageDescription = images.get(id);
+      if (transcription) media.push({ m, text: transcription, source: 'áudio' });
+      if (imageDescription) media.push({ m, text: imageDescription, source: 'imagem' });
+      const label = msgLabel(m, { transcription, imageDescription, noisePatterns });
       if (label === null) continue;
       const who = m.fromMe ? 'Denis (você)' : m.senderName || m.sender || 'contato';
       lines.push(`[${hhmm(m.messageTimestamp)}] ${who}: ${label}`);
     }
-    return lines;
+    return { lines, media };
   }
+  const toLines = async (inst, messages, maxAudios) => (await toLinesFull(inst, messages, maxAudios)).lines;
 
   // Número (…@s.whatsapp.net) de quem mandou a mensagem, quando dá para saber.
   const personJid = (m) => {
@@ -260,7 +302,7 @@ export function createMonitor({ config, registry, store, suggest, transcriber })
         console.log(`[monitor] ${inst.name} ${chatId}: última mensagem já é sua; nada a sugerir`);
         return;
       }
-      const lines = await toLines(inst, messages, 10);
+      const { lines, media } = await toLinesFull(inst, messages, 10, 6);
       let related = '';
       try {
         related = await relatedContext(inst, chatId, isGroup, messages);
@@ -269,13 +311,35 @@ export function createMonitor({ config, registry, store, suggest, transcriber })
       }
       const important = rule?.kind === 'contactName';
       const name = isGroup ? await chatName(inst, chatId, '') : (contactNames.get(`${inst.name}|${chatId}`)?.names || [])[0] || '';
+
+      // dados de pagamento em áudios/imagens recentes (o texto já foi checado na chegada)
+      const recentCut = Date.now() - 24 * 60 * 60 * 1000;
+      for (const x of media) {
+        if (x.m.fromMe || tsMs(x.m.messageTimestamp) < recentCut) continue;
+        const pay = detectPayment(x.text);
+        if (pay.found || /^dados de pagamento:/i.test(x.text)) raiseAlert(inst, chatId, name, x.m, x.text, x.source, pay);
+      }
+
+      const kb = knowledge ? knowledge.contextFor({ instance: inst.name, chatId, chatName: name }) : { text: '', used: [] };
       const out = await suggest({
         instanceLabel: `${inst.name}${inst.profileName ? ` (${inst.profileName})` : ''}`,
         chatName: name,
         isGroup,
         transcript: lines.join('\n'),
         related,
+        knowledge: kb.text,
       });
+      if (out.paymentAlert) raiseAlert(inst, chatId, name, last, msgText(last), 'IA', null, out.paymentAlertReason);
+      const openAlerts = alerts ? alerts.openForChat(inst.name, chatId) : [];
+      // Nunca sugerir resposta que repita/confirme dados de pagamento.
+      const keys = openAlerts.flatMap((a) => (a.keys || []).map((key) => ({ key })));
+      for (const x of media) keys.push(...detectPayment(x.text).identifiers);
+      if (out.reply && repeatsIdentifiers(out.reply, keys)) {
+        stats.blockedReplies++;
+        console.warn(`[alerta] ${inst.name} "${name || chatId}": a sugestão repetia dados de pagamento e foi substituída`);
+        out.reply = 'Recebi. Antes de qualquer pagamento, vou confirmar esses dados com você por ligação, combinado?';
+        out.reason = `${out.reason} (a sugestão original repetia os dados de pagamento e foi trocada por segurança)`;
+      }
       if (!out.needsReply || !out.reply) {
         stats.noReply++;
         console.log(`[monitor] ${inst.name} "${name || chatId}": sem resposta necessária (${out.reason})`);
@@ -294,6 +358,8 @@ export function createMonitor({ config, registry, store, suggest, transcriber })
         reason: out.reason,
         model: out.model,
         ...(important ? { important: true, importantReason: `contato com "${rule.text}" no nome` } : {}),
+        ...(openAlerts.length ? { alert: openAlerts.map((a) => a.id) } : {}),
+        ...(kb.used.length ? { knowledgeUsed: kb.used } : {}),
       });
       stats.generated++;
       console.log(`[monitor] sugestão ${item.id}${important ? ' (IMPORTANTE)' : ''} criada para ${inst.name} "${name || chatId}"`);
@@ -342,6 +408,18 @@ export function createMonitor({ config, registry, store, suggest, transcriber })
       return;
     }
     if (/reaction|call/i.test(String(m.messageType || ''))) return; // reações e ligações não pedem resposta escrita
+    const text = msgText(m);
+    if (text) {
+      const pay = detectPayment(text);
+      if (pay.found) {
+        const nameNow = isGroup ? await chatName(inst, chatId, body.chat?.name) : (contactNames.get(key)?.names || [])[0] || body.chat?.name || '';
+        raiseAlert(inst, chatId, nameNow, m, text, 'texto', pay);
+      }
+      if (isNoise(text, noisePatterns)) {
+        stats.noise++;
+        return; // lista automática de estoque/preço: não gera sugestão
+      }
+    }
     schedule(inst, chatId, isGroup, rule);
   }
 
@@ -366,6 +444,7 @@ export function createMonitor({ config, registry, store, suggest, transcriber })
     if (!suggest) console.warn('[monitor] OPENROUTER_API_KEY ausente: eventos serão recebidos, mas nenhuma sugestão será gerada');
     else suggest.resolveModel?.().catch((err) => console.error(`[ia] não foi possível escolher o modelo: ${err.message}`));
     transcriber?.resolveModel().catch((err) => console.error(`[transcrição] não foi possível escolher o modelo: ${err.message}`));
+    vision?.resolveModel().catch((err) => console.error(`[imagem] não foi possível escolher o modelo: ${err.message}`));
     const url = webhookUrl();
     if (!url) {
       console.error('[monitor] PUBLIC_URL desconhecida; não foi possível cadastrar o webhook');
@@ -424,6 +503,9 @@ export function createMonitor({ config, registry, store, suggest, transcriber })
       aiConfigured: Boolean(suggest),
       ai: suggest?.info ? suggest.info() : { provider: 'openrouter', model: null, note: 'defina OPENROUTER_API_KEY na Railway' },
       transcription: transcriber ? transcriber.info() : { enabled: false, note: 'defina OPENROUTER_API_KEY (e TRANSCRIBE_AUDIO diferente de false)' },
+      images: vision ? vision.info() : { enabled: false, note: 'defina OPENROUTER_API_KEY (e READ_IMAGES diferente de false)' },
+      paymentAlerts: alerts ? alerts.counts() : undefined,
+      knowledgeEntries: knowledge ? knowledge.list().length : 0,
       debounceSeconds: config.debounceSeconds,
       rules: rules.map((r) => ({ instance: r.instance, scope: describeRule(r) })),
       waiting: [...timers.keys()].length,

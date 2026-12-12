@@ -22,6 +22,8 @@ const GROUP_NAMES = { '120363000000000001@g.us': 'Vindi - Cliente X', '120363000
 const webhooks = { 'denis vindi': [{ id: 'w0', url: 'https://outro-sistema.example/hook', enabled: true, events: ['messages'] }], 'denis paraguay': [] };
 const aiCalls = [];
 const sttCalls = [];
+const visionCalls = [];
+const nextAiReply = [];
 const ANA = '5511999999999@s.whatsapp.net';
 const calls = [];
 let mock, child, logs = '';
@@ -41,16 +43,24 @@ before(async () => {
           { id: 'openai/gpt-x', name: 'Outro', created: 1795000000 },
           { id: 'openai/whisper-large-v3', name: 'Whisper Large v3', created: 1780000000, pricing: { prompt: '0.000002' } },
           { id: 'openai/whisper-large-v3-turbo', name: 'Whisper Large v3 Turbo', created: 1785000000, pricing: { prompt: '0.000001' } },
+          { id: 'google/gemini-3-flash', name: 'Gemini 3 Flash', created: 1788000000, architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
+          { id: 'google/gemini-3-flash-lite', name: 'Gemini 3 Flash Lite', created: 1789000000, architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
         ] });
       }
       if (req.url === '/openrouter/audio/transcriptions') {
         sttCalls.push({ auth: req.headers.authorization, type: req.headers['content-type'], hasModel: body.includes('openai/whisper-large-v3-turbo'), hasAudio: body.includes('AUDIO-FALSO') });
         return json({ text: 'pode mandar o orçamento até sexta?' });
       }
+      if (req.url === '/files/img1.jpg') return res.writeHead(200, { 'Content-Type': 'image/jpeg' }).end('IMAGEM-FALSA');
       if (req.url === '/files/aud1.mp3') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end('AUDIO-FALSO');
       if (req.url === '/openrouter/chat/completions') {
-        aiCalls.push({ auth: req.headers.authorization, ...JSON.parse(body) });
-        const reply = { needs_reply: true, reply: 'Olá! Já verifico isso para você.', reason: 'pergunta direta', summary: 'cliente pediu status' };
+        const parsed = JSON.parse(body);
+        if (parsed.model === 'google/gemini-3-flash') {
+          visionCalls.push(parsed);
+          return json({ choices: [{ message: { content: 'DADOS DE PAGAMENTO: comprovante de PIX de R$ 1.500,00 para a chave 7d2c9a10-1234-4abc-9def-0123456789ab' } }] });
+        }
+        aiCalls.push({ auth: req.headers.authorization, ...parsed });
+        const reply = nextAiReply.shift() || { needs_reply: true, reply: 'Olá! Já verifico isso para você.', reason: 'pergunta direta', summary: 'cliente pediu status' };
         return json({ id: 'gen-1', model: 'deepseek/deepseek-v4.1', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '```json\n' + JSON.stringify(reply) + '\n```' } }] });
       }
       if (req.url === '/instance/all') {
@@ -74,6 +84,12 @@ before(async () => {
       if (req.url === '/message/find' && reqBody.messageType === 'call') {
         return json({ messages: [{ messageid: 'CALL1', chatid: ANA, messageType: 'call', fromMe: true, callPeer: { jid: ANA, name: 'Ana' }, content: { duration: 300, isVideo: false }, messageTimestamp: Date.now() - 10 * 60 * 1000 }] });
       }
+      if (req.url === '/message/find' && reqBody.chatid === '5511955554444@s.whatsapp.net') {
+        return json({ messages: [
+          { messageid: 'IMG1', chatid: reqBody.chatid, senderName: 'Fornecedor', messageType: 'ImageMessage', text: 'segue o comprovante', messageTimestamp: Date.now() - 60 * 1000, fromMe: false },
+          { messageid: 'T1', chatid: reqBody.chatid, senderName: 'Fornecedor', text: 'mudamos a conta, agora o pix é 7d2c9a10-1234-4abc-9def-0123456789ab', messageTimestamp: Date.now() - 30 * 1000, fromMe: false },
+        ] });
+      }
       if (req.url === '/message/find' && reqBody.chatid === ANA) {
         return json({ messages: [{ messageid: 'P1', chatid: ANA, fromMe: true, text: 'Ana, te liguei e já resolvemos o orçamento', messageTimestamp: Date.now() - 5 * 60 * 1000 }] });
       }
@@ -82,6 +98,7 @@ before(async () => {
         { messageid: 'AUD1', chatid: '120363000000000001@g.us', sender: '9@lid', sender_pn: ANA, senderName: 'Ana', messageType: 'AudioMessage', messageTimestamp: 1765000050000, fromMe: false, isGroup: true },
         { messageid: 'A', sender: '9@lid', sender_pn: ANA, senderName: 'Ana', text: 'primeira', messageTimestamp: 1765000000000, fromMe: false, isGroup: true },
       ], pagination: { hasMore: false } });
+      if (req.url === '/message/download' && reqBody.id === 'IMG1') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/img1.jpg`, mimetype: 'image/jpeg' });
       if (req.url === '/message/download') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/aud1.mp3`, mimetype: 'audio/mpeg', _req: reqBody });
       if (req.url === '/send/text') return json({ messageid: 'NEW1', chatid: body && JSON.parse(body).number, status: 'Pending' });
       res.writeHead(404).end('{"error":"not found"}');
@@ -188,7 +205,7 @@ test('fluxo completo', async () => {
 
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['approve_reply', 'discard_reply', 'get_group', 'get_media_link', 'list_chats', 'list_group_members', 'list_groups', 'list_pending_replies', 'mark_as_read', 'monitor_status', 'react_to_message', 'read_messages', 'send_message', 'whatsapp_status']);
+  assert.deepEqual(names, ['approve_reply', 'delete_knowledge', 'discard_reply', 'dismiss_alert', 'get_group', 'get_knowledge', 'get_media_link', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_pending_replies', 'mark_as_read', 'monitor_status', 'react_to_message', 'read_messages', 'save_knowledge', 'send_message', 'whatsapp_status']);
 
   const call = async (name, args) => {
     const r = await rpc(token, 'tools/call', { name, arguments: args });
@@ -377,4 +394,72 @@ test('monitoramento: contatos com "Bilal" no nome são importantes nos dois núm
   // um webhook por instância, mesmo com várias regras
   const myUrl = `${BASE}/webhook/uazapi/${WEBHOOK_SECRET}`;
   assert.equal(webhooks['denis vindi'].filter((w) => w.url === myUrl).length, 1);
+});
+
+test('imagens, alerta de pagamento, ruído e base de conhecimento', async () => {
+  const token = await oauthLogin();
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    return { error: r.isError ? r.content[0].text : null, data: r.isError ? null : JSON.parse(r.content[0].text) };
+  };
+  assert.ok(logs.includes('[imagem] OpenRouter: modelo "google/gemini-3-flash"'), logs);
+
+  // base de conhecimento: vale para conversas com "Fornecedor" no nome
+  const kb = await call('save_knowledge', { title: 'Sistema GoldPrime', match: ['fornecedor'], content: 'Erro 502 no painel: pedir para limpar o cache e tentar de novo.' });
+  assert.equal(kb.data.saved, true);
+  assert.equal((await call('list_knowledge', {})).data.entries.length, 1);
+
+  // ruído: lista automática não gera sugestão
+  const before = aiCalls.length;
+  const lista = 'CONFERÊNCIA GERAL DE ESTOQUE\niPhone 15 128 - 10 un\nS24 - 3 un';
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '595981777777@s.whatsapp.net', { text: lista, senderName: 'Bot Estoque' }));
+  const precos = Array.from({ length: 10 }, (_, i) => `Modelo ${i} US$ ${100 + i * 10}`).join('\n');
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '595981777778@s.whatsapp.net', { text: precos, senderName: 'Bot Preço' }));
+  await sleep(1500);
+  assert.equal(aiCalls.length, before, 'listas automáticas não chamam a IA');
+
+  // alerta: troca de conta/pix por texto (na hora) + comprovante em imagem
+  nextAiReply.push({ needs_reply: true, reply: 'Perfeito, vou pagar no pix 7d2c9a10-1234-4abc-9def-0123456789ab hoje.', reason: 'pediu pagamento', summary: 'fornecedor mudou a conta', payment_alert: true, payment_alert_reason: 'mudou a chave PIX' });
+  await hook(WEBHOOK_SECRET, {
+    ...event('denis paraguay', '5511955554444@s.whatsapp.net', { messageid: 'T1', senderName: 'Fornecedor', text: 'mudamos a conta, agora o pix é 7d2c9a10-1234-4abc-9def-0123456789ab' }),
+    chat: { wa_chatid: '5511955554444@s.whatsapp.net', wa_contactName: 'Fornecedor GoldPrime', wa_isGroup: false },
+  });
+  await sleep(150);
+  const alertsNow = (await call('list_alerts', {})).data;
+  assert.equal(alertsNow.count, 1, 'alerta criado na hora, antes da espera');
+  assert.ok(alertsNow.alerts[0].data.some((d) => d.includes('7d2c9a10-1234-4abc-9def-0123456789ab')));
+  assert.equal(alertsNow.alerts[0].mentionsChange, true);
+  await sleep(1500);
+
+  // a imagem foi lida e entrou no prompt; a base de conhecimento também
+  assert.equal(visionCalls.length, 1, logs.split("\n").filter((l) => /imagem|monitor|alerta/.test(l)).slice(-15).join("\n"));
+  assert.ok(visionCalls[0].messages[0].content[1].image_url.url.startsWith('data:image/jpeg;base64,'));
+  const prompt = aiCalls.at(-1).messages[1].content;
+  assert.ok(prompt.includes('[imagem legenda: "segue o comprovante"] conteúdo: DADOS DE PAGAMENTO'), prompt);
+  assert.ok(prompt.includes('<conhecimento>') && prompt.includes('Erro 502'), prompt);
+  assert.ok(aiCalls.at(-1).messages[0].content.includes('SEGURANÇA DE PAGAMENTO'));
+
+  // a sugestão que repetia a chave foi trocada; a pendente aparece primeiro e com alerta
+  const pend = (await call('list_pending_replies', {})).data.replies;
+  const forn = pend[0];
+  assert.equal(forn.chat, 'Fornecedor GoldPrime');
+  assert.match(forn.alert, /ALERTA DE PAGAMENTO/);
+  assert.ok(!forn.suggestion.includes('7d2c9a10'), forn.suggestion);
+  assert.match(forn.suggestion, /confirmar/);
+  assert.deepEqual(forn.knowledgeUsed, ['Sistema GoldPrime']);
+
+  // mesma chave de novo não gera alerta novo; outra chave diferente gera, marcada como diferente
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '5511955554444@s.whatsapp.net', { senderName: 'Fornecedor', text: 'o pix é 7d2c9a10-1234-4abc-9def-0123456789ab' }));
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '5511955554444@s.whatsapp.net', { senderName: 'Fornecedor', text: 'corrigindo, pix: 99999999-1234-4abc-9def-0123456789ab' }));
+  await sleep(200);
+  const al = (await call('list_alerts', {})).data.alerts;
+  const textAlerts = al.filter((a) => a.source === 'texto');
+  assert.equal(textAlerts.length, 2, JSON.stringify(al));
+  assert.equal(textAlerts[0].differentFromPrevious, true);
+  assert.equal((await call('dismiss_alert', { id: textAlerts[0].id, note: 'confirmado por ligação' })).data.dismissed, true);
+
+  const st = (await call('monitor_status', {})).data;
+  assert.equal(st.images.model, 'google/gemini-3-flash');
+  assert.ok(st.stats.noise >= 2 && st.stats.blockedReplies >= 1 && st.paymentAlerts.open >= 1);
+  assert.equal(st.knowledgeEntries, 1);
 });
