@@ -78,7 +78,7 @@ before(async () => {
       LOGIN_PASSWORD: PASSWORD,
       AUTH_SECRET: crypto.randomBytes(32).toString('hex'),
       PUBLIC_URL: BASE,
-      MONITOR_RULES: 'denis paraguay=*;denis vindi=group:vindi',
+      MONITOR_RULES: 'denis paraguay=*;denis vindi=group:vindi;denis vindi=contact:bilal;denis paraguay=contact:Bilal',
       WEBHOOK_SECRET,
       DEBOUNCE_SECONDS: '1',
       DATA_DIR,
@@ -293,4 +293,50 @@ test('monitoramento: webhook, escopo, espera e aprovação', async () => {
   // persistência: as decisões foram gravadas no arquivo
   const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'suggestions.json'), 'utf8'));
   assert.ok(saved.some((i) => i.status === 'sent' && i.edited));
+});
+
+test('monitoramento: contatos com "Bilal" no nome são importantes nos dois números', async () => {
+  const token = await oauthLogin();
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    return { error: r.isError ? r.content[0].text : null, data: r.isError ? null : JSON.parse(r.content[0].text) };
+  };
+  const before = aiCalls.length;
+  // denis vindi, conversa individual: nome salvo na agenda contém "Bilal" (maiúsculas/acentos ignorados)
+  await hook(WEBHOOK_SECRET, { ...event('denis vindi', '971500000001@s.whatsapp.net'), chat: { wa_chatid: '971500000001@s.whatsapp.net', wa_contactName: 'Fornecedor BÍLAL', wa_isGroup: false } });
+  // denis vindi: só o nome de perfil (senderName) contém "bilal"
+  await hook(WEBHOOK_SECRET, event('denis vindi', '971500000002@s.whatsapp.net', { senderName: 'bilal ahmed' }));
+  // denis vindi: contato comum continua fora do escopo
+  await hook(WEBHOOK_SECRET, event('denis vindi', '5511977776666@s.whatsapp.net', { senderName: 'Carlos' }));
+  // denis paraguay: entra (já entrava por "*") e sai marcada como importante
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '595981000099@s.whatsapp.net', { senderName: 'Bilal' }));
+  await sleep(2500);
+  assert.equal(aiCalls.length - before, 3, logs);
+
+  const pending = (await call('list_pending_replies', {})).data;
+  assert.equal(pending.count, 3);
+  assert.ok(pending.replies.every((r) => r.important?.startsWith('IMPORTANTE')));
+  assert.ok(pending.replies.some((r) => r.instance === 'denis vindi' && r.chat === 'Fornecedor BÍLAL'));
+  assert.ok(pending.replies.some((r) => r.instance === 'denis paraguay'));
+
+  // importante aparece antes das comuns
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '595981000123@s.whatsapp.net', { senderName: 'Outro' }));
+  await sleep(1500);
+  const list = (await call('list_pending_replies', {})).data.replies;
+  assert.equal(list.length, 4);
+  assert.ok(!list.at(-1).important && list.slice(0, 3).every((r) => r.important));
+
+  // resposta manual (fromMe, sem nome no evento) ainda descarta a pendente do contato importante
+  await hook(WEBHOOK_SECRET, event('denis vindi', '971500000002@s.whatsapp.net', { fromMe: true, senderName: '' }));
+  await sleep(200);
+  assert.equal((await call('list_pending_replies', {})).data.count, 3);
+
+  const st = (await call('monitor_status', {})).data;
+  const scopes = st.rules.map((r) => `${r.instance}: ${r.scope}`);
+  assert.ok(scopes.includes('denis vindi: conversas com contatos com "bilal" no nome (importantes)'), scopes.join(' | '));
+  assert.ok(scopes.includes('denis vindi: grupos com "vindi" no nome'));
+  assert.ok(scopes.includes('denis paraguay: todas as conversas'));
+  // um webhook por instância, mesmo com várias regras
+  const myUrl = `${BASE}/webhook/uazapi/${WEBHOOK_SECRET}`;
+  assert.equal(webhooks['denis vindi'].filter((w) => w.url === myUrl).length, 1);
 });

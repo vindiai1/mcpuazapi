@@ -371,6 +371,7 @@ export function createMcpServer({ registry, allowSend, store, monitor }) {
       chat: i.chatName || i.chatId,
       chatId: i.chatId,
       isGroup: i.isGroup,
+      important: i.important ? `IMPORTANTE: ${i.importantReason || 'contato importante'}` : undefined,
       createdAt: fmtTime(Date.parse(i.createdAt)),
       summary: i.summary,
       suggestion: i.suggestion,
@@ -399,7 +400,7 @@ export function createMcpServer({ registry, allowSend, store, monitor }) {
       {
         title: 'Respostas sugeridas pendentes',
         description:
-          'Lista as respostas que a IA sugeriu para conversas monitoradas e que aguardam aprovação. Mostre ao usuário a conversa, as últimas mensagens e a sugestão. ' +
+          'Lista as respostas que a IA sugeriu para conversas monitoradas e que aguardam aprovação. Mostre ao usuário a conversa, as últimas mensagens e a sugestão; destaque primeiro as marcadas como IMPORTANTE. ' +
           'Use status="all" para ver também as já enviadas/descartadas.',
         inputSchema: {
           status: z.enum(['pending', 'sent', 'discarded', 'superseded', 'expired', 'failed', 'all']).default('pending'),
@@ -409,7 +410,8 @@ export function createMcpServer({ registry, allowSend, store, monitor }) {
         annotations: READ,
       },
       wrap(async ({ status, include_messages, limit }) => {
-        const items = store.list({ status, limit });
+        // importantes primeiro (ex.: contatos com "Bilal" no nome), depois as mais recentes
+        const items = store.list({ status, limit }).sort((a, b) => Boolean(b.important) - Boolean(a.important));
         return { count: items.length, replies: items.map((i) => fmtPending(i, include_messages)) };
       }),
     );

@@ -40,10 +40,13 @@ export function pickDeepSeek(models) {
   const is41 = (m) => /(^|[^0-9.])v?4\.1([^0-9]|$)/i.test(`${m.id} ${m.name || ''}`);
   const byNewest = (a, b) => (b.created || 0) - (a.created || 0);
   const exact = ds.filter(is41);
-  // Entre as variantes 4.1, prefere a "principal" (sem sufixos como -distill, -lite) e a mais nova.
-  const plain = (m) => !/distill|lite|mini|small|nano|:/i.test(m.id);
-  if (exact.length) return [...exact].sort((a, b) => plain(b) - plain(a) || byNewest(a, b))[0];
-  return [...ds].sort(byNewest).find(plain) || [...ds].sort(byNewest)[0];
+  // Entre as variantes 4.1, prefere a "principal" (sem sufixos como -flash, -lite, -distill,
+  // datas) e, empatando, a mais nova.
+  const variant = (m) => (/distill|lite|mini|small|nano|flash|air|turbo|:/i.test(m.id) ? 1 : 0);
+  const extra = (m) => m.id.replace(/^.*?4\.1/i, '').length; // quanto sobra depois de "4.1"
+  if (exact.length) return [...exact].sort((a, b) => variant(a) - variant(b) || extra(a) - extra(b) || byNewest(a, b))[0];
+  const newest = [...ds].sort(byNewest);
+  return newest.find((m) => !variant(m)) || newest[0];
 }
 
 function parseJsonReply(text) {
@@ -92,6 +95,8 @@ export function createSuggester({ apiKey, model, extraInstructions, baseUrl = 'h
           if (models.length && !found) console.warn(`[ia] ATENÇÃO: AI_MODEL="${model}" não aparece na lista do OpenRouter`);
           resolved = { id: model, name: found?.name || model, structured: found ? supports(found) : false };
         } else {
+          const cands = models.filter((x) => /deepseek/i.test(x.id) && /4\.1/.test(x.id)).map((x) => x.id);
+          if (cands.length) console.log(`[ia] modelos DeepSeek 4.1 no OpenRouter: ${cands.join(', ')}`);
           const m = pickDeepSeek(models);
           if (!m) throw new Error('Nenhum modelo DeepSeek encontrado no OpenRouter; defina AI_MODEL.');
           resolved = { id: m.id, name: m.name || m.id, structured: supports(m) };

@@ -7,10 +7,14 @@ import express from 'express';
 const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
 const TZ = process.env.TIMEZONE || 'America/Sao_Paulo';
 
-// "denis paraguay=*;denis vindi=group:vindi"
-//   *            todas as conversas (individuais e grupos)
-//   groups       todos os grupos
-//   group:texto  grupos cujo nome contém "texto"
+// "denis paraguay=*;denis vindi=group:vindi;denis vindi=contact:bilal"
+//   *              todas as conversas (individuais e grupos)
+//   groups         todos os grupos
+//   group:texto    grupos cujo nome contém "texto"
+//   contact:texto  conversas individuais com contato cujo nome salvo ou nome de perfil
+//                  contém "texto" (essas sugestões saem marcadas como importantes)
+// Uma instância pode ter várias regras (repita "nome=regra"); basta uma bater.
+// Maiúsculas e acentos são ignorados.
 export function parseRules(spec) {
   const rules = [];
   for (const part of String(spec || '').split(';')) {
@@ -19,8 +23,17 @@ export function parseRules(spec) {
     if (rule === '*') rules.push({ instance: name, kind: 'all' });
     else if (rule === 'groups') rules.push({ instance: name, kind: 'groups' });
     else if (rule.startsWith('group:')) rules.push({ instance: name, kind: 'groupName', text: rule.slice(6).trim() });
+    else if (rule.startsWith('contact:')) rules.push({ instance: name, kind: 'contactName', text: rule.slice(8).trim() });
+    else console.warn(`[monitor] regra ignorada (formato desconhecido): "${part.trim()}"`);
   }
   return rules;
+}
+
+function describeRule(r) {
+  if (r.kind === 'all') return 'todas as conversas';
+  if (r.kind === 'groups') return 'todos os grupos';
+  if (r.kind === 'groupName') return `grupos com "${r.text}" no nome`;
+  return `conversas com contatos com "${r.text}" no nome (importantes)`;
 }
 
 function hhmm(ms) {
@@ -55,6 +68,7 @@ export function createMonitor({ config, registry, store, suggest }) {
   const timers = new Map(); // "inst|chat" -> timeout
   const seen = new Map(); // messageid -> ts (dedupe)
   const groupNames = new Map(); // "inst|chat" -> { name, at }
+  const contactNames = new Map(); // "inst|chat" -> { names: [], at }
   const stats = { received: 0, inScope: 0, generated: 0, noReply: 0, errors: 0, lastEventAt: null, lastError: null };
 
   setInterval(() => {
@@ -63,7 +77,7 @@ export function createMonitor({ config, registry, store, suggest }) {
   }, 10 * 60 * 1000).unref();
 
   const enabled = rules.length > 0 && Boolean(config.webhookSecret);
-  const ruleFor = (instanceName) => rules.find((r) => norm(r.instance) === norm(instanceName));
+  const rulesFor = (instanceName) => rules.filter((r) => norm(r.instance) === norm(instanceName));
   const webhookUrl = () => (config.publicUrl ? `${config.publicUrl}/webhook/uazapi/${config.webhookSecret}` : null);
 
   async function chatName(inst, chatId, payloadName) {
@@ -81,16 +95,51 @@ export function createMonitor({ config, registry, store, suggest }) {
     return name;
   }
 
-  async function inScope(rule, inst, chatId, isGroup, name) {
-    if (!rule) return false;
-    if (chatId.endsWith('@broadcast') || chatId.endsWith('@newsletter') || chatId === 'status@broadcast') return false;
-    if (rule.kind === 'all') return true;
-    if (!isGroup) return false;
-    if (rule.kind === 'groups') return true;
-    return norm(await chatName(inst, chatId, name)).includes(norm(rule.text));
+  // Nomes do contato de uma conversa individual: nome salvo na agenda e nome de perfil.
+  // Vêm do próprio webhook; se faltarem, consulta a uazapi uma vez (cache de 30 min).
+  async function contactNamesOf(inst, chatId, body) {
+    const key = `${inst.name}|${chatId}`;
+    const c = body?.chat || {};
+    const m = body?.message || {};
+    const fromPayload = [c.wa_contactName, c.wa_name, c.name, c.lead_name, c.lead_fullName, m.fromMe ? '' : m.senderName].filter(Boolean);
+    const cached = contactNames.get(key);
+    let names = fromPayload;
+    if (!names.length && cached && Date.now() - cached.at < 30 * 60 * 1000) names = cached.names;
+    if (!names.length) {
+      try {
+        const r = await inst.client.findChats({ wa_chatid: chatId, limit: 1 });
+        const chat = (r?.chats || [])[0] || {};
+        names = [chat.wa_contactName, chat.wa_name, chat.name, chat.lead_name].filter(Boolean);
+      } catch {
+        /* sem nome */
+      }
+    }
+    if (names.length) contactNames.set(key, { names: [...new Set([...(cached?.names || []), ...names])].slice(-6), at: Date.now() });
+    return contactNames.get(key)?.names || names;
   }
 
-  async function generate(inst, chatId, isGroup) {
+  // Devolve a primeira regra que bate (ou null).
+  async function matchRule(instRules, inst, chatId, isGroup, body) {
+    if (!instRules.length) return null;
+    if (chatId.endsWith('@broadcast') || chatId.endsWith('@newsletter') || chatId === 'status@broadcast') return null;
+    // as regras de contato importante vêm primeiro, para marcar a sugestão como importante
+    const ordered = [...instRules].sort((a, b) => (b.kind === 'contactName') - (a.kind === 'contactName'));
+    for (const rule of ordered) {
+      if (rule.kind === 'contactName') {
+        if (isGroup) continue;
+        const names = await contactNamesOf(inst, chatId, body);
+        if (names.some((n) => norm(n).includes(norm(rule.text)))) return rule;
+        continue;
+      }
+      if (rule.kind === 'all') return rule;
+      if (!isGroup) continue;
+      if (rule.kind === 'groups') return rule;
+      if (norm(await chatName(inst, chatId, body?.chat?.name)).includes(norm(rule.text))) return rule;
+    }
+    return null;
+  }
+
+  async function generate(inst, chatId, isGroup, rule) {
     const key = `${inst.name}|${chatId}`;
     timers.delete(key);
     if (!suggest) return;
@@ -110,7 +159,8 @@ export function createMonitor({ config, registry, store, suggest }) {
         const who = m.fromMe ? 'Denis (você)' : m.senderName || m.sender || 'contato';
         lines.push(`[${hhmm(m.messageTimestamp)}] ${who}: ${label}`);
       }
-      const name = await chatName(inst, chatId, '');
+      const important = rule?.kind === 'contactName';
+      const name = isGroup ? await chatName(inst, chatId, '') : (contactNames.get(`${inst.name}|${chatId}`)?.names || [])[0] || '';
       const out = await suggest({
         instanceLabel: `${inst.name}${inst.profileName ? ` (${inst.profileName})` : ''}`,
         chatName: name,
@@ -133,9 +183,10 @@ export function createMonitor({ config, registry, store, suggest }) {
         suggestion: out.reply,
         reason: out.reason,
         model: out.model,
+        ...(important ? { important: true, importantReason: `contato com "${rule.text}" no nome` } : {}),
       });
       stats.generated++;
-      console.log(`[monitor] sugestão ${item.id} criada para ${inst.name} "${name || chatId}"`);
+      console.log(`[monitor] sugestão ${item.id}${important ? ' (IMPORTANTE)' : ''} criada para ${inst.name} "${name || chatId}"`);
     } catch (err) {
       stats.errors++;
       stats.lastError = `${new Date().toISOString()} ${err.message}`;
@@ -143,12 +194,12 @@ export function createMonitor({ config, registry, store, suggest }) {
     }
   }
 
-  function schedule(inst, chatId, isGroup) {
+  function schedule(inst, chatId, isGroup, rule) {
     const key = `${inst.name}|${chatId}`;
     clearTimeout(timers.get(key));
     timers.set(
       key,
-      setTimeout(() => generate(inst, chatId, isGroup), debounceMs),
+      setTimeout(() => generate(inst, chatId, isGroup, rule), debounceMs),
     );
   }
 
@@ -168,8 +219,8 @@ export function createMonitor({ config, registry, store, suggest }) {
     stats.lastEventAt = new Date().toISOString();
     if (m.wasSentByApi) return; // envios feitos pela API (inclusive os aprovados aqui)
     const isGroup = Boolean(m.isGroup ?? body.chat?.wa_isGroup ?? chatId.endsWith('@g.us'));
-    const rule = ruleFor(inst.name);
-    if (!(await inScope(rule, inst, chatId, isGroup, isGroup ? body.chat?.name : ''))) return;
+    const rule = await matchRule(rulesFor(inst.name), inst, chatId, isGroup, body);
+    if (!rule) return;
     stats.inScope++;
     const key = `${inst.name}|${chatId}`;
     if (m.fromMe) {
@@ -181,7 +232,7 @@ export function createMonitor({ config, registry, store, suggest }) {
       return;
     }
     if (/reaction/i.test(String(m.messageType || ''))) return;
-    schedule(inst, chatId, isGroup);
+    schedule(inst, chatId, isGroup, rule);
   }
 
   // Rota do webhook: URL secreta + token da instância no corpo precisam conferir.
@@ -210,7 +261,9 @@ export function createMonitor({ config, registry, store, suggest }) {
       return [];
     }
     const results = [];
-    for (const rule of rules) {
+    const instanceNames = [...new Map(rules.map((r) => [norm(r.instance), r.instance])).values()];
+    for (const instanceName of instanceNames) {
+      const rule = { instance: instanceName };
       let inst;
       try {
         inst = await registry.get(rule.instance);
@@ -260,10 +313,7 @@ export function createMonitor({ config, registry, store, suggest }) {
       aiConfigured: Boolean(suggest),
       ai: suggest?.info ? suggest.info() : { provider: 'openrouter', model: null, note: 'defina OPENROUTER_API_KEY na Railway' },
       debounceSeconds: config.debounceSeconds,
-      rules: rules.map((r) => ({
-        instance: r.instance,
-        scope: r.kind === 'all' ? 'todas as conversas' : r.kind === 'groups' ? 'todos os grupos' : `grupos com "${r.text}" no nome`,
-      })),
+      rules: rules.map((r) => ({ instance: r.instance, scope: describeRule(r) })),
       waiting: [...timers.keys()].length,
       stats,
       suggestions: store.counts(),

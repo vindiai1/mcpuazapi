@@ -54,7 +54,11 @@ os existentes) nas instâncias monitoradas e acompanha as mensagens novas:
 | `discard_reply` | Descarta sem enviar |
 
 Escopo (`MONITOR_RULES`): `nome=*` todas as conversas; `nome=groups` todos os grupos;
-`nome=group:texto` grupos com "texto" no nome. Ex.: `denis paraguay=*;denis vindi=group:vindi`.
+`nome=group:texto` grupos com "texto" no nome; `nome=contact:texto` conversas individuais com
+contato cujo nome salvo ou nome de perfil contém "texto" — essas sugestões saem marcadas como
+**IMPORTANTE** e aparecem primeiro. Uma instância pode ter várias regras (basta uma bater);
+maiúsculas e acentos são ignorados. Ex.:
+`denis paraguay=*;denis vindi=group:vindi;denis vindi=contact:bilal;denis paraguay=contact:bilal`.
 
 As sugestões ficam em `DATA_DIR/suggestions.json` (na Railway, um volume em `/data`).
 
