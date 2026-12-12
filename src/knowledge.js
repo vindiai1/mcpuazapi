@@ -54,8 +54,8 @@ export function createKnowledge(dataDir) {
       f.set(items);
       return item;
     },
-    // Carrega entradas de variáveis de ambiente privadas KNOWLEDGE_<NOME> = {"title","match","instance?","content"}
-    // (JSON). Atualiza a entrada "env-<nome>" a cada inicialização; edições feitas pelo Claude nessas
+    // Carrega entradas de variáveis de ambiente privadas KNOWLEDGE_<NOME>: JSON {"title","match","instance?","content"}
+    // ou texto (1ª linha "título | termos | instância", linha em branco, conteúdo). Atualiza a entrada "env-<nome>" a cada inicialização; edições feitas pelo Claude nessas
     // entradas são sobrescritas no próximo deploy (edite a variável na Railway).
     loadFromEnv(env = process.env) {
       const items = f.get();
@@ -64,7 +64,14 @@ export function createKnowledge(dataDir) {
         const mm = k.match(/^KNOWLEDGE_([A-Z0-9_]+)$/);
         if (!mm || !v) continue;
         try {
-          const e = JSON.parse(v);
+          // JSON, ou texto: 1ª linha "título | termo1, termo2 | instância (opcional)", linha em branco, conteúdo
+          let e;
+          if (v.trim().startsWith('{')) e = JSON.parse(v);
+          else {
+            const [head, ...rest] = v.replace(/\r/g, '').split('\n');
+            const [title, match, instance] = head.split('|').map((x) => x?.trim());
+            e = { title, match, instance, content: rest.join('\n').trim() };
+          }
           const id = `env-${mm[1].toLowerCase()}`;
           const match = (Array.isArray(e.match) ? e.match : String(e.match || '').split(',')).map((t) => t.trim()).filter(Boolean);
           if (!e.title || !e.content || !match.length) throw new Error('precisa de title, match e content');

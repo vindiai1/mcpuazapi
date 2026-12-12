@@ -126,7 +126,7 @@ before(async () => {
       WEBHOOK_SECRET,
       DEBOUNCE_SECONDS: '1',
       RELAY_RULES: 'denis paraguay|movimenta,pagamento|transfer,transferencia,pago,comprovante|0.02',
-      KNOWLEDGE_TESTE_ENV: JSON.stringify({ title: 'Crown Mobile', match: ['*'], instance: 'denis paraguay', content: 'Transferência PY → SP: Logística > Nova transferência.' }),
+      KNOWLEDGE_TESTE_ENV: 'Crown Mobile | * | denis paraguay\n\nTransferência PY → SP: Logística > Nova transferência.',
       DATA_DIR,
       OPENROUTER_API_KEY: 'chave-falsa-de-teste',
       OPENROUTER_BASE_URL: `http://127.0.0.1:${mock.address().port}/openrouter`,
