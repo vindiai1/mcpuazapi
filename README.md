@@ -148,3 +148,17 @@ com muitas linhas de preço) não geram sugestão e aparecem omitidas no context
 cada cliente/sistema (ex.: GoldPrime, Vindi System) em `DATA_DIR/knowledge.json`. Cada entrada tem
 `match` (partes do nome do grupo/conversa, ids, ou `*`) e entra no contexto da IA nas conversas
 correspondentes. Não guarde senhas nem chaves ali.
+
+Entradas também podem vir de variáveis de ambiente privadas `KNOWLEDGE_<NOME>` (JSON com `title`,
+`match`, `instance` opcional e `content`), carregadas a cada inicialização — útil para resumos de
+sistemas que não devem ir para o repositório público.
+
+## Repasse obrigatório entre grupos
+
+`RELAY_RULES="instância|termos dos grupos|palavras-gatilho|minutos"` (várias separadas por `;`).
+Quando Denis manda num grupo do conjunto uma mensagem com gatilho (ex.: "transferência", "pago") ou
+um comprovante (imagem/documento), o servidor confere depois de N minutos se ela também foi mandada
+nos outros grupos do conjunto (mesmo valor, ou comprovante perto do horário). Se faltar algum, cria
+um alerta "repasse esquecido" em `list_alerts`. Nada é enviado automaticamente. Os grupos do conjunto
+aparecem no log na inicialização. Ex.:
+`denis paraguay|movimenta,pagamento|transfer,transferencia,pago,deposito,giro,comprovante|15`.

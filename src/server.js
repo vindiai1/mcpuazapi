@@ -10,6 +10,7 @@ import { createMonitor } from './monitor.js';
 import { createTranscriber } from './transcribe.js';
 import { createVision } from './vision.js';
 import { createKnowledge, createAlerts } from './knowledge.js';
+import { createRelay } from './relay.js';
 
 const config = loadConfig();
 const registry = createInstanceRegistry({
@@ -33,8 +34,18 @@ const vision = config.readImages
   ? createVision({ apiKey: config.openrouterApiKey, baseUrl: config.openrouterBaseUrl, model: config.visionModel, dataDir: config.dataDir })
   : null;
 const knowledge = createKnowledge(config.dataDir);
+knowledge.loadFromEnv();
 const alerts = createAlerts(config.dataDir);
-const monitor = createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts });
+const relay = createRelay({
+  spec: config.relayRules,
+  registry,
+  alerts,
+  hhmm: (t) => {
+    const n = Number(t || 0);
+    return new Date(n < 1e12 ? n * 1000 : n).toLocaleTimeString('pt-BR', { timeZone: process.env.TIMEZONE || 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' });
+  },
+});
+const monitor = createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay });
 
 const app = express();
 app.set('trust proxy', 1); // Railway fica atrás de um proxy HTTPS

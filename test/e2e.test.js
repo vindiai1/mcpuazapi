@@ -71,6 +71,13 @@ before(async () => {
       calls.push({ method: req.method, url: req.url, inst, admintoken: req.headers.admintoken, body: body ? JSON.parse(body) : null });
       if (!inst) return res.writeHead(401).end('{"error":"Invalid token."}');
       if (req.url === '/instance/status') return json({ instance: { status: 'connected', name: inst, token: 'NAO-VAZAR' }, status: { connected: true, loggedIn: true } });
+      if (req.url === '/group/list' && inst === 'denis paraguay' && JSON.parse(body || '{}').limit === 200) {
+        return json({ groups: [
+          { JID: 'R1@g.us', Name: 'Movimentação PY' }, { JID: 'R2@g.us', Name: 'Pagamentos Local' }, { JID: 'R3@g.us', Name: 'PAGAMENTOS' }, { JID: 'R4@g.us', Name: 'Clientes' },
+        ], pagination: { hasMore: false } });
+      }
+      if (req.url === '/message/find' && JSON.parse(body || '{}').chatid === 'R2@g.us') return json({ messages: [{ messageid: 'R2M', fromMe: true, text: 'Transferência de 1500 enviada', messageTimestamp: Date.now() - 60000 }] });
+      if (req.url === '/message/find' && ['R3@g.us', 'R4@g.us'].includes(JSON.parse(body || '{}').chatid)) return json({ messages: [{ messageid: 'R3M', fromMe: true, text: 'bom dia', messageTimestamp: Date.now() - 60000 }] });
       if (req.url === '/group/list') return json({ groups: [{ JID: inst === 'denis vindi' ? '120363000000000001@g.us' : '120363000000000002@g.us', Name: `Equipe ${inst}`, Participants: null }], pagination: { totalRecords: 1, hasMore: false } });
       if (req.url === '/webhook' && req.method === 'GET') return json(webhooks[inst] || []);
       if (req.url === '/webhook' && req.method === 'POST') {
@@ -118,6 +125,8 @@ before(async () => {
       MONITOR_RULES: 'denis paraguay=*;denis vindi=group:vindi;denis vindi=contact:bilal;denis paraguay=contact:Bilal',
       WEBHOOK_SECRET,
       DEBOUNCE_SECONDS: '1',
+      RELAY_RULES: 'denis paraguay|movimenta,pagamento|transfer,transferencia,pago,comprovante|0.02',
+      KNOWLEDGE_TESTE_ENV: JSON.stringify({ title: 'Crown Mobile', match: ['*'], instance: 'denis paraguay', content: 'Transferência PY → SP: Logística > Nova transferência.' }),
       DATA_DIR,
       OPENROUTER_API_KEY: 'chave-falsa-de-teste',
       OPENROUTER_BASE_URL: `http://127.0.0.1:${mock.address().port}/openrouter`,
@@ -407,7 +416,7 @@ test('imagens, alerta de pagamento, ruído e base de conhecimento', async () => 
   // base de conhecimento: vale para conversas com "Fornecedor" no nome
   const kb = await call('save_knowledge', { title: 'Sistema GoldPrime', match: ['fornecedor'], content: 'Erro 502 no painel: pedir para limpar o cache e tentar de novo.' });
   assert.equal(kb.data.saved, true);
-  assert.equal((await call('list_knowledge', {})).data.entries.length, 1);
+  assert.equal((await call('list_knowledge', {})).data.entries.length, 2);
 
   // ruído: lista automática não gera sugestão
   const before = aiCalls.length;
@@ -446,7 +455,7 @@ test('imagens, alerta de pagamento, ruído e base de conhecimento', async () => 
   assert.match(forn.alert, /ALERTA DE PAGAMENTO/);
   assert.ok(!forn.suggestion.includes('7d2c9a10'), forn.suggestion);
   assert.match(forn.suggestion, /confirmar/);
-  assert.deepEqual(forn.knowledgeUsed, ['Sistema GoldPrime']);
+  assert.deepEqual(forn.knowledgeUsed.sort(), ['Crown Mobile', 'Sistema GoldPrime']);
 
   // mesma chave de novo não gera alerta novo; outra chave diferente gera, marcada como diferente
   await hook(WEBHOOK_SECRET, event('denis paraguay', '5511955554444@s.whatsapp.net', { senderName: 'Fornecedor', text: 'o pix é 7d2c9a10-1234-4abc-9def-0123456789ab' }));
@@ -461,5 +470,29 @@ test('imagens, alerta de pagamento, ruído e base de conhecimento', async () => 
   const st = (await call('monitor_status', {})).data;
   assert.equal(st.images.model, 'google/gemini-3-flash');
   assert.ok(st.stats.noise >= 2 && st.stats.blockedReplies >= 1 && st.paymentAlerts.open >= 1);
-  assert.equal(st.knowledgeEntries, 1);
+  assert.equal(st.knowledgeEntries.length, 2);
+});
+
+test('repasse obrigatório e conhecimento vindo das variáveis', async () => {
+  const token = await oauthLogin();
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    return { error: r.isError ? r.content[0].text : null, data: r.isError ? null : JSON.parse(r.content[0].text) };
+  };
+  assert.ok(logs.includes('[repasse] "denis paraguay": 3 grupo(s) no conjunto: Movimentação PY | Pagamentos Local | PAGAMENTOS'), logs);
+  assert.ok(logs.includes('[conhecimento] 1 entrada(s) carregada(s) das variáveis: Crown Mobile'));
+
+  // Denis manda a transferência no grupo de movimentação; está no "Pagamentos Local" mas falta no "PAGAMENTOS"
+  await hook(WEBHOOK_SECRET, event('denis paraguay', 'R1@g.us', { fromMe: true, text: 'Transferência feita: US$ 1.500,00 para SP' }));
+  // mensagem comum (sem gatilho) não é conferida
+  await hook(WEBHOOK_SECRET, event('denis paraguay', 'R1@g.us', { fromMe: true, text: 'bom dia pessoal' }));
+  await sleep(2500);
+  const al = (await call('list_alerts', {})).data.alerts.filter((a) => a.source === 'repasse');
+  assert.equal(al.length, 1, JSON.stringify(al));
+  assert.match(al[0].reason, /"Movimentação PY".*não encontrei em: "PAGAMENTOS"/);
+  assert.ok(!al[0].reason.includes('Pagamentos Local') && !al[0].reason.includes('Clientes'));
+
+  const st = (await call('monitor_status', {})).data;
+  assert.equal(st.relay.missing, 1);
+  assert.ok(st.knowledgeEntries.some((e) => e.startsWith('Crown Mobile')));
 });

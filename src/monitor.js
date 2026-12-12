@@ -89,7 +89,7 @@ function msgLabel(m, { transcription, imageDescription, noisePatterns = [] } = {
   return `[${type || 'mensagem'}]`;
 }
 
-export function createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts }) {
+export function createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay }) {
   const noisePatterns = config.noisePatterns || [];
   const rules = parseRules(config.monitorRules);
   const debounceMs = config.debounceSeconds * 1000;
@@ -395,6 +395,8 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
     stats.lastEventAt = new Date().toISOString();
     if (m.wasSentByApi) return; // envios feitos pela API (inclusive os aprovados aqui)
     const isGroup = Boolean(m.isGroup ?? body.chat?.wa_isGroup ?? chatId.endsWith('@g.us'));
+    // repasse obrigatório (independe do escopo das sugestões)
+    if (relay?.enabled && m.fromMe && isGroup) relay.onMessage(inst, m, chatId).catch((err) => console.error(`[repasse] ${err.message}`));
     const rule = await matchRule(rulesFor(inst.name), inst, chatId, isGroup, body);
     if (!rule) return;
     stats.inScope++;
@@ -445,6 +447,15 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
     else suggest.resolveModel?.().catch((err) => console.error(`[ia] não foi possível escolher o modelo: ${err.message}`));
     transcriber?.resolveModel().catch((err) => console.error(`[transcrição] não foi possível escolher o modelo: ${err.message}`));
     vision?.resolveModel().catch((err) => console.error(`[imagem] não foi possível escolher o modelo: ${err.message}`));
+    if (relay?.enabled) {
+      for (const r of relay.status().rules) {
+        registry
+          .get(r.instance)
+          .then((inst) => relay.groupsFor(inst))
+          .then((gs) => console.log(`[repasse] "${r.instance}": ${gs.length} grupo(s) no conjunto: ${gs.map((g) => g.name).join(' | ') || 'nenhum'}`))
+          .catch((err) => console.error(`[repasse] não foi possível listar os grupos de "${r.instance}": ${err.message}`));
+      }
+    }
     const url = webhookUrl();
     if (!url) {
       console.error('[monitor] PUBLIC_URL desconhecida; não foi possível cadastrar o webhook');
@@ -505,7 +516,8 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
       transcription: transcriber ? transcriber.info() : { enabled: false, note: 'defina OPENROUTER_API_KEY (e TRANSCRIBE_AUDIO diferente de false)' },
       images: vision ? vision.info() : { enabled: false, note: 'defina OPENROUTER_API_KEY (e READ_IMAGES diferente de false)' },
       paymentAlerts: alerts ? alerts.counts() : undefined,
-      knowledgeEntries: knowledge ? knowledge.list().length : 0,
+      knowledgeEntries: knowledge ? knowledge.list().map((e) => `${e.title} (${e.match.join(', ')}${e.instance ? ` @${e.instance}` : ''})`) : [],
+      relay: relay?.enabled ? relay.status() : undefined,
       debounceSeconds: config.debounceSeconds,
       rules: rules.map((r) => ({ instance: r.instance, scope: describeRule(r) })),
       waiting: [...timers.keys()].length,

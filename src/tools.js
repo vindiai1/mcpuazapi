@@ -471,7 +471,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         {
           title: 'Alertas de pagamento',
           description:
-            'Lista alertas de dados de pagamento novos ou diferentes (chave PIX, conta, carteira, alias) recebidos nas conversas monitoradas — possível golpe. ' +
+            'Lista alertas: dados de pagamento novos ou diferentes (chave PIX, conta, carteira, alias) recebidos nas conversas monitoradas — possível golpe — ' +
+            'e repasses esquecidos (uma transferência/comprovante que Denis mandou num grupo e faltou mandar nos outros do mesmo conjunto). ' +
             'Mostre-os ao usuário com destaque, antes das sugestões. Nunca confirme os dados por mensagem: o certo é confirmar por ligação ou canal conhecido.',
           inputSchema: {
             status: z.enum(['open', 'dismissed', 'all']).default('open'),

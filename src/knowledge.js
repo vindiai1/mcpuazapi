@@ -54,6 +54,35 @@ export function createKnowledge(dataDir) {
       f.set(items);
       return item;
     },
+    // Carrega entradas de variáveis de ambiente privadas KNOWLEDGE_<NOME> = {"title","match","instance?","content"}
+    // (JSON). Atualiza a entrada "env-<nome>" a cada inicialização; edições feitas pelo Claude nessas
+    // entradas são sobrescritas no próximo deploy (edite a variável na Railway).
+    loadFromEnv(env = process.env) {
+      const items = f.get();
+      const loaded = [];
+      for (const [k, v] of Object.entries(env)) {
+        const mm = k.match(/^KNOWLEDGE_([A-Z0-9_]+)$/);
+        if (!mm || !v) continue;
+        try {
+          const e = JSON.parse(v);
+          const id = `env-${mm[1].toLowerCase()}`;
+          const match = (Array.isArray(e.match) ? e.match : String(e.match || '').split(',')).map((t) => t.trim()).filter(Boolean);
+          if (!e.title || !e.content || !match.length) throw new Error('precisa de title, match e content');
+          const entry = { id, title: e.title, match, instance: e.instance || undefined, content: String(e.content), updatedAt: new Date().toISOString(), source: k };
+          const i = items.findIndex((x) => x.id === id);
+          if (i >= 0) items[i] = entry;
+          else items.push(entry);
+          loaded.push(`${e.title} (${String(e.content).length} caracteres)`);
+        } catch (err) {
+          console.error(`[conhecimento] variável ${k} inválida: ${err.message}`);
+        }
+      }
+      if (loaded.length) {
+        f.set(items);
+        console.log(`[conhecimento] ${loaded.length} entrada(s) carregada(s) das variáveis: ${loaded.join('; ')}`);
+      }
+      return loaded.length;
+    },
     remove(id) {
       const items = f.get();
       const next = items.filter((e) => e.id !== id);
