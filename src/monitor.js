@@ -396,7 +396,7 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
     if (m.wasSentByApi) return; // envios feitos pela API (inclusive os aprovados aqui)
     const isGroup = Boolean(m.isGroup ?? body.chat?.wa_isGroup ?? chatId.endsWith('@g.us'));
     // repasse obrigatório (independe do escopo das sugestões)
-    if (relay?.enabled && m.fromMe && isGroup) relay.onMessage(inst, m, chatId).catch((err) => console.error(`[repasse] ${err.message}`));
+    if (relay?.enabled && isGroup && relay.isOurs(m)) relay.onMessage(inst, m, chatId).catch((err) => console.error(`[repasse] ${err.message}`));
     const rule = await matchRule(rulesFor(inst.name), inst, chatId, isGroup, body);
     if (!rule) return;
     stats.inScope++;
@@ -448,12 +448,12 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
     transcriber?.resolveModel().catch((err) => console.error(`[transcrição] não foi possível escolher o modelo: ${err.message}`));
     vision?.resolveModel().catch((err) => console.error(`[imagem] não foi possível escolher o modelo: ${err.message}`));
     if (relay?.enabled) {
-      for (const r of relay.status().rules) {
+      for (const name of new Set(relay.status().rules.map((r) => r.instance))) {
         registry
-          .get(r.instance)
-          .then((inst) => relay.groupsFor(inst))
-          .then((gs) => console.log(`[repasse] "${r.instance}": ${gs.length} grupo(s) no conjunto: ${gs.map((g) => g.name).join(' | ') || 'nenhum'}`))
-          .catch((err) => console.error(`[repasse] não foi possível listar os grupos de "${r.instance}": ${err.message}`));
+          .get(name)
+          .then(async (inst) => [await relay.groupsFor(inst), await relay.layout(inst)])
+          .then(([gs, layout]) => console.log(`[repasse] "${name}": ${gs.length} grupo(s) no conjunto: ${gs.map((g) => g.name).join(' | ') || 'nenhum'} — ${layout.join('; ')}`))
+          .catch((err) => console.error(`[repasse] não foi possível listar os grupos de "${name}": ${err.message}`));
       }
     }
     const url = webhookUrl();

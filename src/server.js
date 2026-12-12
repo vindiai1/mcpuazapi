@@ -38,6 +38,7 @@ knowledge.loadFromEnv();
 const alerts = createAlerts(config.dataDir);
 const relay = createRelay({
   spec: config.relayRules,
+  senders: config.relaySenders,
   registry,
   alerts,
   hhmm: (t) => {

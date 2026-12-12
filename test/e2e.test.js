@@ -76,7 +76,7 @@ before(async () => {
           { JID: 'R1@g.us', Name: 'Movimentação PY' }, { JID: 'R2@g.us', Name: 'Pagamentos Local' }, { JID: 'R3@g.us', Name: 'PAGAMENTOS' }, { JID: 'R4@g.us', Name: 'Clientes' },
         ], pagination: { hasMore: false } });
       }
-      if (req.url === '/message/find' && JSON.parse(body || '{}').chatid === 'R2@g.us') return json({ messages: [{ messageid: 'R2M', fromMe: true, text: 'Transferência de 1500 enviada', messageTimestamp: Date.now() - 60000 }] });
+      if (req.url === '/message/find' && JSON.parse(body || '{}').chatid === 'R2@g.us') return json({ messages: [{ messageid: 'R2M', fromMe: false, senderName: 'Crown Mobile', text: 'Pedido CM-123 US$ 1.500,00', messageTimestamp: Date.now() - 60000 }] });
       if (req.url === '/message/find' && ['R3@g.us', 'R4@g.us'].includes(JSON.parse(body || '{}').chatid)) return json({ messages: [{ messageid: 'R3M', fromMe: true, text: 'bom dia', messageTimestamp: Date.now() - 60000 }] });
       if (req.url === '/group/list') return json({ groups: [{ JID: inst === 'denis vindi' ? '120363000000000001@g.us' : '120363000000000002@g.us', Name: `Equipe ${inst}`, Participants: null }], pagination: { totalRecords: 1, hasMore: false } });
       if (req.url === '/webhook' && req.method === 'GET') return json(webhooks[inst] || []);
@@ -125,7 +125,8 @@ before(async () => {
       MONITOR_RULES: 'denis paraguay=*;denis vindi=group:vindi;denis vindi=contact:bilal;denis paraguay=contact:Bilal',
       WEBHOOK_SECRET,
       DEBOUNCE_SECONDS: '1',
-      RELAY_RULES: 'denis paraguay|movimenta,pagamento|transfer,transferencia,pago,comprovante|0.02',
+      RELAY_RULES: 'denis paraguay|comprovante|comprovante,pix,@imagem|pagamento|movimenta|0.02;denis paraguay|transferencia|transfer|movimenta|pagamento|0.02;denis paraguay|pedido|pedido,@documento|movimenta,pagamento||0.02',
+      RELAY_SENDERS: 'crown mobile',
       KNOWLEDGE_TESTE_ENV: 'Crown Mobile | * | denis paraguay\n\nTransferência PY → SP: Logística > Nova transferência.',
       DATA_DIR,
       OPENROUTER_API_KEY: 'chave-falsa-de-teste',
@@ -479,20 +480,30 @@ test('repasse obrigatório e conhecimento vindo das variáveis', async () => {
     const r = await rpc(token, 'tools/call', { name, arguments: args });
     return { error: r.isError ? r.content[0].text : null, data: r.isError ? null : JSON.parse(r.content[0].text) };
   };
-  assert.ok(logs.includes('[repasse] "denis paraguay": 3 grupo(s) no conjunto: Movimentação PY | Pagamentos Local | PAGAMENTOS'), logs);
+  assert.ok(logs.includes('[repasse] "denis paraguay": 3 grupo(s) no conjunto: Movimentação PY | Pagamentos Local | PAGAMENTOS — comprovante → Pagamentos Local + PAGAMENTOS; transferencia → Movimentação PY; pedido → Movimentação PY + Pagamentos Local + PAGAMENTOS'), logs);
   assert.ok(logs.includes('[conhecimento] 1 entrada(s) carregada(s) das variáveis: Crown Mobile'));
 
-  // Denis manda a transferência no grupo de movimentação; está no "Pagamentos Local" mas falta no "PAGAMENTOS"
-  await hook(WEBHOOK_SECRET, event('denis paraguay', 'R1@g.us', { fromMe: true, text: 'Transferência feita: US$ 1.500,00 para SP' }));
-  // mensagem comum (sem gatilho) não é conferida
+  // Pedido vai nos 3: Denis manda em Movimentação; o "Pagamentos Local" tem (mandado pela conta Crown Mobile,
+  // que conta como "você" via RELAY_SENDERS), mas falta no "PAGAMENTOS"
+  await hook(WEBHOOK_SECRET, event('denis paraguay', 'R1@g.us', { fromMe: true, text: 'Pedido CM-123 US$ 1.500,00' }));
+  // Transferência vai só em Movimentação: nada a conferir
+  await hook(WEBHOOK_SECRET, event('denis paraguay', 'R1@g.us', { fromMe: true, text: 'Transferência 25 feita' }));
+  // ...e no grupo de pagamentos é grupo errado (alerta na hora)
+  await hook(WEBHOOK_SECRET, event('denis paraguay', 'R2@g.us', { fromMe: true, text: 'nota de transferência 26 enviada' }));
+  // mensagem comum (sem gatilho) e mensagem de outra pessoa não são conferidas
   await hook(WEBHOOK_SECRET, event('denis paraguay', 'R1@g.us', { fromMe: true, text: 'bom dia pessoal' }));
+  await hook(WEBHOOK_SECRET, event('denis paraguay', 'R3@g.us', { text: 'a transferência chegou?' }));
   await sleep(2500);
   const al = (await call('list_alerts', {})).data.alerts.filter((a) => a.source === 'repasse');
-  assert.equal(al.length, 1, JSON.stringify(al));
-  assert.match(al[0].reason, /"Movimentação PY".*não encontrei em: "PAGAMENTOS"/);
-  assert.ok(!al[0].reason.includes('Pagamentos Local') && !al[0].reason.includes('Clientes'));
+  assert.equal(al.length, 2, JSON.stringify(al));
+  const missing = al.find((a) => a.kinds.includes('repasse esquecido'));
+  assert.match(missing.reason, /pedido .*"Movimentação PY".*não encontrei em: "PAGAMENTOS"/);
+  assert.ok(!missing.reason.includes('Pagamentos Local') && !missing.reason.includes('Clientes'));
+  const wrong = al.find((a) => a.kinds.includes('grupo errado'));
+  assert.match(wrong.reason, /transferencia .*"Pagamentos Local".*vai em: "Movimentação PY"/);
 
   const st = (await call('monitor_status', {})).data;
   assert.equal(st.relay.missing, 1);
+  assert.equal(st.relay.wrongGroup, 1);
   assert.ok(st.knowledgeEntries.some((e) => e.startsWith('Crown Mobile')));
 });

@@ -155,10 +155,23 @@ sistemas que não devem ir para o repositório público.
 
 ## Repasse obrigatório entre grupos
 
-`RELAY_RULES="instância|termos dos grupos|palavras-gatilho|minutos"` (várias separadas por `;`).
-Quando Denis manda num grupo do conjunto uma mensagem com gatilho (ex.: "transferência", "pago") ou
-um comprovante (imagem/documento), o servidor confere depois de N minutos se ela também foi mandada
-nos outros grupos do conjunto (mesmo valor, ou comprovante perto do horário). Se faltar algum, cria
-um alerta "repasse esquecido" em `list_alerts`. Nada é enviado automaticamente. Os grupos do conjunto
-aparecem no log na inicialização. Ex.:
-`denis paraguay|movimenta,pagamento|transfer,transferencia,pago,deposito,giro,comprovante|15`.
+Cada tipo de mensagem tem seus grupos: `RELAY_RULES="instância|tipo|gatilhos|grupos obrigatórios|grupos errados|minutos"`
+(várias separadas por `;`; a primeira regra cujo gatilho bate decide o tipo). Gatilhos são palavras
+(sem acento) e/ou `@imagem` / `@documento`; grupos são termos contidos no nome do grupo.
+
+- Quando Denis manda uma mensagem de um tipo num grupo obrigatório, o servidor confere depois de N
+  minutos se ela também está nos outros obrigatórios (mesmo valor, mesma mídia perto do horário, ou
+  mesmo tipo). Se faltar, cria o alerta "repasse esquecido" em `list_alerts`.
+- Se uma mensagem identificada por palavra cair num grupo errado, alerta "grupo errado" na hora.
+- `RELAY_SENDERS` (opcional): outros remetentes que contam como "você" (ex.: `crown mobile`).
+- Nada é enviado automaticamente. O mapa tipo → grupos aparece no log na inicialização.
+
+Exemplo (Crown Mobile: comprovante nos 2 de pagamento, transferência só em movimentação, pedido nos 3):
+
+```
+denis paraguay|comprovante|comprovante,pix,deposito,@imagem|pagamento|movimenta|15;
+denis paraguay|transferencia|transfer|movimenta|pagamento|15;
+denis paraguay|pedido|pedido,invoice,@documento|movimenta,pagamento||15
+```
+
+O formato antigo de 4 campos (`instância|grupos|gatilhos|minutos`, tudo em todos) continua aceito.

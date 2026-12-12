@@ -73,6 +73,7 @@ export function loadConfig() {
     readImages: optional('READ_IMAGES', 'true').toLowerCase() !== 'false',
     // Repasse obrigatório entre grupos (ver src/relay.js)
     relayRules: optional('RELAY_RULES', ''),
+    relaySenders: optional('RELAY_SENDERS', ''),
     // Frases extras que marcam uma mensagem como lista automática (ruído), separadas por "|"
     noisePatterns: optional('NOISE_PATTERNS', '')
       .split('|')

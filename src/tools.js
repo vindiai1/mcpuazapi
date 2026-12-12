@@ -494,6 +494,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
               differentFromPrevious: a.differentFromPrevious || undefined,
               mentionsChange: a.changeLanguage || undefined,
               source: a.source,
+              kinds: a.kinds?.length ? a.kinds : undefined,
               reason: a.reason || undefined,
               message: a.excerpt,
               note: a.note,
