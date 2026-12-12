@@ -30,10 +30,19 @@ before(async () => {
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       const json = (o) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(o));
-      if (req.url === '/v1/messages') {
-        aiCalls.push(JSON.parse(body));
+      // OpenRouter falso: lista de modelos + chat/completions
+      if (req.url === '/openrouter/models') {
+        return json({ data: [
+          { id: 'deepseek/deepseek-chat-v3.1', name: 'DeepSeek V3.1', created: 1755000000, supported_parameters: ['response_format'] },
+          { id: 'deepseek/deepseek-v4.1', name: 'DeepSeek V4.1', created: 1790000000, supported_parameters: ['response_format', 'structured_outputs'] },
+          { id: 'deepseek/deepseek-v4.1:free', name: 'DeepSeek V4.1 (free)', created: 1790000000, supported_parameters: [] },
+          { id: 'openai/gpt-x', name: 'Outro', created: 1795000000 },
+        ] });
+      }
+      if (req.url === '/openrouter/chat/completions') {
+        aiCalls.push({ auth: req.headers.authorization, ...JSON.parse(body) });
         const reply = { needs_reply: true, reply: 'Olá! Já verifico isso para você.', reason: 'pergunta direta', summary: 'cliente pediu status' };
-        return json({ id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(reply) }], usage: { input_tokens: 1, output_tokens: 1 } });
+        return json({ id: 'gen-1', model: 'deepseek/deepseek-v4.1', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '```json\n' + JSON.stringify(reply) + '\n```' } }] });
       }
       if (req.url === '/instance/all') {
         if (req.headers.admintoken !== ADMIN_TOKEN) return res.writeHead(401).end('{"error":"bad admin token"}');
@@ -73,8 +82,8 @@ before(async () => {
       WEBHOOK_SECRET,
       DEBOUNCE_SECONDS: '1',
       DATA_DIR,
-      ANTHROPIC_API_KEY: 'chave-falsa-de-teste',
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${mock.address().port}`,
+      OPENROUTER_API_KEY: 'chave-falsa-de-teste',
+      OPENROUTER_BASE_URL: `http://127.0.0.1:${mock.address().port}/openrouter`,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -233,7 +242,12 @@ test('monitoramento: webhook, escopo, espera e aprovação', async () => {
   await sleep(2500);
 
   assert.equal(aiCalls.length, 2, `IA chamada 2 vezes (vindi cliente X + paraguay), logs:\n${logs}`);
-  assert.ok(aiCalls.every((c) => c.model === 'claude-opus-5-5' && c.output_config?.format?.type === 'json_schema'));
+  assert.ok(
+    aiCalls.every((c) => c.model === 'deepseek/deepseek-v4.1' && c.response_format?.type === 'json_schema' && c.auth === 'Bearer chave-falsa-de-teste'),
+    JSON.stringify(aiCalls.map((c) => [c.model, c.response_format?.type])),
+  );
+  assert.ok(logs.includes('modelo "deepseek/deepseek-v4.1"'));
+  assert.ok(!logs.includes('chave-falsa-de-teste'), 'a chave nunca aparece no log');
   const sendsBefore = calls.filter((c) => c.url === '/send/text').length;
 
   const token = await oauthLogin();
@@ -272,6 +286,8 @@ test('monitoramento: webhook, escopo, espera e aprovação', async () => {
   const st = (await call('monitor_status', {})).data;
   assert.equal(st.enabled, true);
   assert.equal(st.aiConfigured, true);
+  assert.equal(st.ai.model, 'deepseek/deepseek-v4.1');
+  assert.ok(!JSON.stringify(st).includes('chave-falsa-de-teste'));
   assert.ok(!JSON.stringify(st).includes(TOKENS['denis vindi']));
 
   // persistência: as decisões foram gravadas no arquivo

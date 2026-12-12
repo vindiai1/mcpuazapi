@@ -60,8 +60,10 @@ export function loadConfig() {
     })(),
     debounceSeconds: Number(optional('DEBOUNCE_SECONDS', '150')),
     dataDir: optional('DATA_DIR', './data'),
-    anthropicApiKey: optional('ANTHROPIC_API_KEY', ''),
-    aiModel: optional('AI_MODEL', 'claude-opus-5-5'),
+    openrouterApiKey: optional('OPENROUTER_API_KEY', ''),
+    openrouterBaseUrl: optional('OPENROUTER_BASE_URL', 'https://openrouter.ai/api/v1'),
+    // Id exato do modelo no OpenRouter; vazio = escolhe o DeepSeek 4.1 automaticamente.
+    aiModel: optional('AI_MODEL', ''),
     aiInstructions: optional('AI_INSTRUCTIONS', ''),
     // Se "false", o servidor só lê (a ferramenta de envio fica desativada).
     allowSend: optional('ALLOW_SEND', 'true').toLowerCase() !== 'false',

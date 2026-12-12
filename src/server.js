@@ -17,7 +17,12 @@ const registry = createInstanceRegistry({
 });
 const { router: oauthRouter, requireBearer } = createOAuth(config);
 const store = createStore(config.dataDir);
-const suggest = createSuggester({ apiKey: config.anthropicApiKey, model: config.aiModel, extraInstructions: config.aiInstructions });
+const suggest = createSuggester({
+  apiKey: config.openrouterApiKey,
+  model: config.aiModel,
+  baseUrl: config.openrouterBaseUrl,
+  extraInstructions: config.aiInstructions,
+});
 const monitor = createMonitor({ config, registry, store, suggest });
 
 const app = express();

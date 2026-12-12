@@ -202,7 +202,8 @@ export function createMonitor({ config, registry, store, suggest }) {
       console.log('[monitor] desativado (defina MONITOR_RULES e WEBHOOK_SECRET para ativar)');
       return [];
     }
-    if (!suggest) console.warn('[monitor] ANTHROPIC_API_KEY ausente: eventos serão recebidos, mas nenhuma sugestão será gerada');
+    if (!suggest) console.warn('[monitor] OPENROUTER_API_KEY ausente: eventos serão recebidos, mas nenhuma sugestão será gerada');
+    else suggest.resolveModel?.().catch((err) => console.error(`[ia] não foi possível escolher o modelo: ${err.message}`));
     const url = webhookUrl();
     if (!url) {
       console.error('[monitor] PUBLIC_URL desconhecida; não foi possível cadastrar o webhook');
@@ -257,6 +258,7 @@ export function createMonitor({ config, registry, store, suggest }) {
     return {
       enabled,
       aiConfigured: Boolean(suggest),
+      ai: suggest?.info ? suggest.info() : { provider: 'openrouter', model: null, note: 'defina OPENROUTER_API_KEY na Railway' },
       debounceSeconds: config.debounceSeconds,
       rules: rules.map((r) => ({
         instance: r.instance,

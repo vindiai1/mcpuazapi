@@ -37,8 +37,10 @@ os existentes) nas instâncias monitoradas e acompanha as mensagens novas:
 
 1. Mensagem nova numa conversa dentro do escopo → espera `DEBOUNCE_SECONDS` (padrão 150 s) sem
    mensagem nova naquela conversa.
-2. A IA (Claude, via `ANTHROPIC_API_KEY`) lê as últimas 40 mensagens e decide se vale responder;
-   se sim, escreve uma resposta sugerida.
+2. A IA (DeepSeek 4.1 via OpenRouter, chave em `OPENROUTER_API_KEY`) lê as últimas 40 mensagens e
+   decide se vale responder; se sim, escreve uma resposta sugerida. Sem `AI_MODEL`, o servidor
+   consulta a lista de modelos do OpenRouter e escolhe o DeepSeek 4.1 (ou o DeepSeek mais novo);
+   o id escolhido aparece no log e em `monitor_status`. Para fixar outro, defina `AI_MODEL`.
 3. A sugestão fica **pendente**. **Nada é enviado sem aprovação.** No Claude, peça "quais respostas
    estão pendentes?" — `list_pending_replies` mostra a conversa e a sugestão; responda "ok"
    (`approve_reply`), "não" (`discard_reply`) ou dite um texto editado (`approve_reply` com `text`).
