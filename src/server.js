@@ -7,6 +7,7 @@ import { createMcpServer } from './tools.js';
 import { createStore } from './store.js';
 import { createSuggester } from './ai.js';
 import { createMonitor } from './monitor.js';
+import { createTranscriber } from './transcribe.js';
 
 const config = loadConfig();
 const registry = createInstanceRegistry({
@@ -23,7 +24,10 @@ const suggest = createSuggester({
   baseUrl: config.openrouterBaseUrl,
   extraInstructions: config.aiInstructions,
 });
-const monitor = createMonitor({ config, registry, store, suggest });
+const transcriber = config.transcribeEnabled
+  ? createTranscriber({ apiKey: config.openrouterApiKey, baseUrl: config.openrouterBaseUrl, model: config.transcribeModel, dataDir: config.dataDir })
+  : null;
+const monitor = createMonitor({ config, registry, store, suggest, transcriber });
 
 const app = express();
 app.set('trust proxy', 1); // Railway fica atrás de um proxy HTTPS
@@ -51,7 +55,7 @@ app.use(oauthRouter);
 
 // Endpoint MCP (Streamable HTTP, modo sem sessão: um servidor por requisição).
 app.post('/mcp', requireBearer, express.json({ limit: '1mb' }), async (req, res) => {
-  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor });
+  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor, transcriber });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
     transport.close();

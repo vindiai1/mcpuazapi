@@ -41,6 +41,9 @@ os existentes) nas instâncias monitoradas e acompanha as mensagens novas:
    decide se vale responder; se sim, escreve uma resposta sugerida. Sem `AI_MODEL`, o servidor
    consulta a lista de modelos do OpenRouter e escolhe o DeepSeek 4.1 (ou o DeepSeek mais novo);
    o id escolhido aparece no log e em `monitor_status`. Para fixar outro, defina `AI_MODEL`.
+   Áudios são transcritos (OpenRouter, Whisper turbo) e ligações entram como "[ligação ...]". Em
+   grupos, a IA também lê a conversa privada e as ligações (últimas 72 h) de Denis com quem está
+   esperando resposta: se o assunto já foi resolvido no privado ou por telefone, não sugere nada.
 3. A sugestão fica **pendente**. **Nada é enviado sem aprovação.** No Claude, peça "quais respostas
    estão pendentes?" — `list_pending_replies` mostra a conversa e a sugestão; responda "ok"
    (`approve_reply`), "não" (`discard_reply`) ou dite um texto editado (`approve_reply` com `text`).
@@ -107,3 +110,12 @@ cp .env.example .env   # preencha os valores
 node --env-file=.env src/server.js
 npm test               # teste ponta a ponta com uazapi simulada
 ```
+
+## Transcrição de áudios
+
+Com `OPENROUTER_API_KEY`, `read_messages` devolve o texto dos áudios em `transcription`, e o
+monitoramento usa a transcrição ao sugerir respostas. O servidor escolhe na lista de modelos do
+OpenRouter o Whisper "turbo" (ou defina `TRANSCRIBE_MODEL`); se o OpenRouter não oferecer
+Whisper, a transcrição fica desativada e o log lista as alternativas. As transcrições ficam em
+cache em `DATA_DIR/transcriptions.json` (cada áudio é transcrito uma vez só). `TRANSCRIBE_AUDIO=false`
+desliga a transcrição.

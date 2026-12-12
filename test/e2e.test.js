@@ -21,6 +21,8 @@ const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpuazapi-test-'));
 const GROUP_NAMES = { '120363000000000001@g.us': 'Vindi - Cliente X', '120363000000000003@g.us': 'Família' };
 const webhooks = { 'denis vindi': [{ id: 'w0', url: 'https://outro-sistema.example/hook', enabled: true, events: ['messages'] }], 'denis paraguay': [] };
 const aiCalls = [];
+const sttCalls = [];
+const ANA = '5511999999999@s.whatsapp.net';
 const calls = [];
 let mock, child, logs = '';
 
@@ -37,8 +39,15 @@ before(async () => {
           { id: 'deepseek/deepseek-v4.1', name: 'DeepSeek V4.1', created: 1790000000, supported_parameters: ['response_format', 'structured_outputs'] },
           { id: 'deepseek/deepseek-v4.1:free', name: 'DeepSeek V4.1 (free)', created: 1790000000, supported_parameters: [] },
           { id: 'openai/gpt-x', name: 'Outro', created: 1795000000 },
+          { id: 'openai/whisper-large-v3', name: 'Whisper Large v3', created: 1780000000, pricing: { prompt: '0.000002' } },
+          { id: 'openai/whisper-large-v3-turbo', name: 'Whisper Large v3 Turbo', created: 1785000000, pricing: { prompt: '0.000001' } },
         ] });
       }
+      if (req.url === '/openrouter/audio/transcriptions') {
+        sttCalls.push({ auth: req.headers.authorization, type: req.headers['content-type'], hasModel: body.includes('openai/whisper-large-v3-turbo'), hasAudio: body.includes('AUDIO-FALSO') });
+        return json({ text: 'pode mandar o orçamento até sexta?' });
+      }
+      if (req.url === '/files/aud1.mp3') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end('AUDIO-FALSO');
       if (req.url === '/openrouter/chat/completions') {
         aiCalls.push({ auth: req.headers.authorization, ...JSON.parse(body) });
         const reply = { needs_reply: true, reply: 'Olá! Já verifico isso para você.', reason: 'pergunta direta', summary: 'cliente pediu status' };
@@ -62,7 +71,18 @@ before(async () => {
       const reqBody = body ? JSON.parse(body) : {};
       if (req.url === '/group/info' && reqBody.groupjid !== '120363000000000001@g.us') return json({ JID: reqBody.groupjid, Name: GROUP_NAMES[reqBody.groupjid] || 'Outro', Participants: [] });
       if (req.url === '/group/info') return json({ JID: '120363000000000001@g.us', Name: GROUP_NAMES['120363000000000001@g.us'], Participants: [{ JID: '1@lid', PhoneNumber: '5511999999999@s.whatsapp.net', DisplayName: 'Ana', IsAdmin: true }, { JID: '2@lid', DisplayName: 'Beto' }] });
-      if (req.url === '/message/find') return json({ messages: [{ messageid: 'B', chatid: '120363000000000001@g.us', senderName: 'Beto', text: 'segunda', messageTimestamp: 1765000100000, fromMe: false, isGroup: true }, { messageid: 'A', senderName: 'Ana', text: 'primeira', messageTimestamp: 1765000000000, fromMe: false, isGroup: true }], pagination: { hasMore: false } });
+      if (req.url === '/message/find' && reqBody.messageType === 'call') {
+        return json({ messages: [{ messageid: 'CALL1', chatid: ANA, messageType: 'call', fromMe: true, callPeer: { jid: ANA, name: 'Ana' }, content: { duration: 300, isVideo: false }, messageTimestamp: Date.now() - 10 * 60 * 1000 }] });
+      }
+      if (req.url === '/message/find' && reqBody.chatid === ANA) {
+        return json({ messages: [{ messageid: 'P1', chatid: ANA, fromMe: true, text: 'Ana, te liguei e já resolvemos o orçamento', messageTimestamp: Date.now() - 5 * 60 * 1000 }] });
+      }
+      if (req.url === '/message/find') return json({ messages: [
+        { messageid: 'B', chatid: '120363000000000001@g.us', senderName: 'Beto', text: 'segunda', messageTimestamp: 1765000100000, fromMe: false, isGroup: true },
+        { messageid: 'AUD1', chatid: '120363000000000001@g.us', sender: '9@lid', sender_pn: ANA, senderName: 'Ana', messageType: 'AudioMessage', messageTimestamp: 1765000050000, fromMe: false, isGroup: true },
+        { messageid: 'A', sender: '9@lid', sender_pn: ANA, senderName: 'Ana', text: 'primeira', messageTimestamp: 1765000000000, fromMe: false, isGroup: true },
+      ], pagination: { hasMore: false } });
+      if (req.url === '/message/download') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/aud1.mp3`, mimetype: 'audio/mpeg', _req: reqBody });
       if (req.url === '/send/text') return json({ messageid: 'NEW1', chatid: body && JSON.parse(body).number, status: 'Pending' });
       res.writeHead(404).end('{"error":"not found"}');
     });
@@ -197,7 +217,16 @@ test('fluxo completo', async () => {
 
   const msgs = await call('read_messages', { chat_id: '120363000000000001', instance: 'Denis Vindi', limit: 10 });
   assert.equal(msgs.chat, '120363000000000001@g.us');
-  assert.deepEqual(msgs.messages.map((m) => m.text), ['primeira', 'segunda']);
+  assert.deepEqual(msgs.messages.map((m) => m.text), ['primeira', undefined, 'segunda']);
+  assert.equal(msgs.messages[1].transcription, 'pode mandar o orçamento até sexta?');
+  assert.equal(sttCalls.length, 1);
+  assert.ok(sttCalls[0].hasModel && sttCalls[0].hasAudio && sttCalls[0].auth === 'Bearer chave-falsa-de-teste' && /multipart/.test(sttCalls[0].type));
+  assert.ok(calls.some((c) => c.url === '/message/download' && c.body.id === 'AUD1' && c.body.generate_mp3 === true));
+  // lendo de novo não transcreve outra vez (cache)
+  await call('read_messages', { chat_id: '120363000000000001', instance: 'Denis Vindi', limit: 10 });
+  assert.equal(sttCalls.length, 1);
+  await sleep(1300); // o cache é gravado em disco com um pequeno atraso
+  assert.ok(fs.readFileSync(path.join(DATA_DIR, 'transcriptions.json'), 'utf8').includes('orçamento'));
 
   const sent = await call('send_message', { chat_id: '120363000000000001@g.us', text: 'oi', reply_to_message_id: 'B', instance: 'vindi' });
   assert.equal(sent.id, 'NEW1');
@@ -247,6 +276,13 @@ test('monitoramento: webhook, escopo, espera e aprovação', async () => {
     JSON.stringify(aiCalls.map((c) => [c.model, c.response_format?.type])),
   );
   assert.ok(logs.includes('modelo "deepseek/deepseek-v4.1"'));
+  assert.ok(logs.includes('[transcrição] OpenRouter: modelo "openai/whisper-large-v3-turbo"'), logs);
+  // a IA recebe o áudio transcrito e, no grupo, a conversa privada + ligação com quem falou (Ana)
+  const groupCall = aiCalls.find((c) => c.messages[1].content.includes('Vindi - Cliente X'));
+  const prompt = groupCall.messages[1].content;
+  assert.ok(prompt.includes('[áudio] "pode mandar o orçamento até sexta?"'), prompt);
+  assert.ok(prompt.includes('<contexto_privado>') && prompt.includes('Conversa privada e ligações de Denis com Ana'), prompt);
+  assert.ok(prompt.includes('te liguei e já resolvemos') && prompt.includes('[ligação feita por Denis, 5 min]'), prompt);
   assert.ok(!logs.includes('chave-falsa-de-teste'), 'a chave nunca aparece no log');
   const sendsBefore = calls.filter((c) => c.url === '/send/text').length;
 
@@ -287,6 +323,8 @@ test('monitoramento: webhook, escopo, espera e aprovação', async () => {
   assert.equal(st.enabled, true);
   assert.equal(st.aiConfigured, true);
   assert.equal(st.ai.model, 'deepseek/deepseek-v4.1');
+  assert.equal(st.transcription.enabled, true);
+  assert.equal(st.transcription.model, 'openai/whisper-large-v3-turbo');
   assert.ok(!JSON.stringify(st).includes('chave-falsa-de-teste'));
   assert.ok(!JSON.stringify(st).includes(TOKENS['denis vindi']));
 

@@ -65,6 +65,9 @@ export function loadConfig() {
     // Id exato do modelo no OpenRouter; vazio = escolhe o DeepSeek 4.1 automaticamente.
     aiModel: optional('AI_MODEL', ''),
     aiInstructions: optional('AI_INSTRUCTIONS', ''),
+    // Transcrição de áudios (OpenRouter, Whisper). Vazio = escolhe o Whisper turbo automaticamente.
+    transcribeModel: optional('TRANSCRIBE_MODEL', ''),
+    transcribeEnabled: optional('TRANSCRIBE_AUDIO', 'true').toLowerCase() !== 'false',
     // Se "false", o servidor só lê (a ferramenta de envio fica desativada).
     allowSend: optional('ALLOW_SEND', 'true').toLowerCase() !== 'false',
   };

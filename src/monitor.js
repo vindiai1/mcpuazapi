@@ -49,11 +49,32 @@ function msgText(m) {
   return '';
 }
 
-function msgLabel(m) {
-  const t = msgText(m);
+const tsMs = (v) => {
+  const n = Number(v || 0);
+  return n < 1e12 ? n * 1000 : n;
+};
+const RELATED_WINDOW_MS = 72 * 60 * 60 * 1000;
+
+function callText(m) {
+  let c = m.content;
+  if (typeof c === 'string') {
+    try {
+      c = JSON.parse(c);
+    } catch {
+      c = {};
+    }
+  }
+  const secs = Number(c?.duration ?? c?.Duration ?? 0);
+  const dur = secs > 0 ? `, ${secs >= 60 ? `${Math.round(secs / 60)} min` : `${secs} s`}` : '';
+  return `[${c?.isVideo ? 'chamada de vídeo' : 'ligação'} ${m.fromMe ? 'feita por Denis' : 'recebida'}${dur}]`;
+}
+
+function msgLabel(m, transcription) {
   const type = String(m.messageType || '');
+  if (/call/i.test(type)) return callText(m);
+  if (/audio|ptt/i.test(type)) return transcription ? `[áudio] "${transcription}"` : '[áudio sem transcrição]';
+  const t = msgText(m);
   if (t) return t;
-  if (/audio|ptt/i.test(type)) return '[áudio]';
   if (/image/i.test(type)) return '[imagem]';
   if (/video/i.test(type)) return '[vídeo]';
   if (/document/i.test(type)) return '[documento]';
@@ -62,7 +83,7 @@ function msgLabel(m) {
   return `[${type || 'mensagem'}]`;
 }
 
-export function createMonitor({ config, registry, store, suggest }) {
+export function createMonitor({ config, registry, store, suggest, transcriber }) {
   const rules = parseRules(config.monitorRules);
   const debounceMs = config.debounceSeconds * 1000;
   const timers = new Map(); // "inst|chat" -> timeout
@@ -139,25 +160,112 @@ export function createMonitor({ config, registry, store, suggest }) {
     return null;
   }
 
+  // Histórico de ligações da instância (cache de 60 s).
+  const callCache = new Map(); // inst -> { at, list }
+  async function recentCalls(inst) {
+    const c = callCache.get(inst.name);
+    if (c && Date.now() - c.at < 60 * 1000) return c.list;
+    let list = [];
+    try {
+      const r = await inst.client.findMessages({ messageType: 'call', limit: 100, offset: 0 });
+      list = r?.messages || [];
+    } catch (err) {
+      console.warn(`[monitor] não foi possível ler o histórico de ligações de "${inst.name}": ${err.message}`);
+    }
+    callCache.set(inst.name, { at: Date.now(), list });
+    return list;
+  }
+
+  const sortByTime = (list) => list.slice().sort((a, b) => tsMs(a.messageTimestamp) - tsMs(b.messageTimestamp));
+
+  async function toLines(inst, messages, maxAudios) {
+    const transcripts = transcriber ? await transcriber.transcribeAll(inst, messages, maxAudios) : new Map();
+    const lines = [];
+    for (const m of messages) {
+      const label = msgLabel(m, transcripts.get(m.messageid || m.id));
+      if (label === null) continue;
+      const who = m.fromMe ? 'Denis (você)' : m.senderName || m.sender || 'contato';
+      lines.push(`[${hhmm(m.messageTimestamp)}] ${who}: ${label}`);
+    }
+    return lines;
+  }
+
+  // Número (…@s.whatsapp.net) de quem mandou a mensagem, quando dá para saber.
+  const personJid = (m) => {
+    for (const v of [m.sender_pn, m.sender, m.callPeer?.jid, m.chatid]) {
+      if (typeof v === 'string' && v.endsWith('@s.whatsapp.net')) return v;
+    }
+    return null;
+  };
+  const personIds = (m) => [m.sender_pn, m.sender_lid, m.sender, m.callPeer?.jid, m.chatid].filter((v) => typeof v === 'string' && !v.endsWith('@g.us'));
+
+  // Contexto extra: conversa privada e ligações com as pessoas que estão esperando resposta.
+  async function relatedContext(inst, chatId, isGroup, messages) {
+    const sinceMs = Date.now() - RELATED_WINDOW_MS;
+    const sections = [];
+    const calls = await recentCalls(inst);
+    const callsWith = (ids) =>
+      calls.filter((c) => tsMs(c.messageTimestamp) >= sinceMs && personIds(c).some((id) => ids.has(id)));
+
+    if (!isGroup) {
+      const ids = new Set([chatId]);
+      const inChat = new Set(messages.map((m) => m.messageid || m.id));
+      const extra = sortByTime(callsWith(ids).filter((c) => !inChat.has(c.messageid || c.id)));
+      if (extra.length) sections.push(`Ligações com este contato:\n${(await toLines(inst, extra, 0)).join('\n')}`);
+      return sections.join('\n\n');
+    }
+
+    // Pessoas que falaram no grupo depois da última mensagem de Denis (no máximo 3).
+    let lastMine = -1;
+    messages.forEach((m, i) => {
+      if (m.fromMe) lastMine = i;
+    });
+    const waiting = messages.slice(lastMine + 1).filter((m) => !m.fromMe);
+    const people = new Map(); // jid -> { name, ids }
+    for (const m of waiting.reverse()) {
+      const jid = personJid(m);
+      if (!jid || people.has(jid)) continue;
+      people.set(jid, { name: m.senderName || jid.split('@')[0], ids: new Set(personIds(m)) });
+      if (people.size >= 3) break;
+    }
+    for (const [jid, p] of people) {
+      p.ids.add(jid);
+      let priv = [];
+      try {
+        const r = await inst.client.findMessages({ chatid: jid, limit: 15, offset: 0 });
+        priv = (r?.messages || []).filter((m) => tsMs(m.messageTimestamp) >= sinceMs);
+      } catch {
+        /* sem conversa privada */
+      }
+      const inPriv = new Set(priv.map((m) => m.messageid || m.id));
+      const extraCalls = callsWith(p.ids).filter((c) => !inPriv.has(c.messageid || c.id));
+      const all = sortByTime([...priv, ...extraCalls]);
+      if (!all.length) continue;
+      const lines = await toLines(inst, all, 3);
+      if (lines.length) sections.push(`Conversa privada e ligações de Denis com ${p.name} (mesmo número, últimas 72 h):\n${lines.join('\n')}`);
+    }
+    return sections.join('\n\n');
+  }
+
   async function generate(inst, chatId, isGroup, rule) {
     const key = `${inst.name}|${chatId}`;
     timers.delete(key);
     if (!suggest) return;
     try {
       const r = await inst.client.findMessages({ chatid: chatId, limit: 40, offset: 0 });
-      const messages = (r?.messages || []).slice().sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0));
+      const messages = sortByTime(r?.messages || []);
       if (!messages.length) return;
       const last = messages[messages.length - 1];
       if (last.fromMe) {
         console.log(`[monitor] ${inst.name} ${chatId}: última mensagem já é sua; nada a sugerir`);
         return;
       }
-      const lines = [];
-      for (const m of messages) {
-        const label = msgLabel(m);
-        if (label === null) continue;
-        const who = m.fromMe ? 'Denis (você)' : m.senderName || m.sender || 'contato';
-        lines.push(`[${hhmm(m.messageTimestamp)}] ${who}: ${label}`);
+      const lines = await toLines(inst, messages, 10);
+      let related = '';
+      try {
+        related = await relatedContext(inst, chatId, isGroup, messages);
+      } catch (err) {
+        console.warn(`[monitor] contexto extra indisponível (${inst.name} ${chatId}): ${err.message}`);
       }
       const important = rule?.kind === 'contactName';
       const name = isGroup ? await chatName(inst, chatId, '') : (contactNames.get(`${inst.name}|${chatId}`)?.names || [])[0] || '';
@@ -166,6 +274,7 @@ export function createMonitor({ config, registry, store, suggest }) {
         chatName: name,
         isGroup,
         transcript: lines.join('\n'),
+        related,
       });
       if (!out.needsReply || !out.reply) {
         stats.noReply++;
@@ -179,6 +288,7 @@ export function createMonitor({ config, registry, store, suggest }) {
         isGroup,
         lastMessageId: last.messageid || last.id,
         context: lines.slice(-10),
+        ...(related ? { relatedContext: related.split('\n').slice(-12) } : {}),
         summary: out.summary,
         suggestion: out.reply,
         reason: out.reason,
@@ -231,7 +341,7 @@ export function createMonitor({ config, registry, store, suggest }) {
       if (n) console.log(`[monitor] ${inst.name} ${chatId}: você respondeu; ${n} sugestão(ões) descartada(s)`);
       return;
     }
-    if (/reaction/i.test(String(m.messageType || ''))) return;
+    if (/reaction|call/i.test(String(m.messageType || ''))) return; // reações e ligações não pedem resposta escrita
     schedule(inst, chatId, isGroup, rule);
   }
 
@@ -255,6 +365,7 @@ export function createMonitor({ config, registry, store, suggest }) {
     }
     if (!suggest) console.warn('[monitor] OPENROUTER_API_KEY ausente: eventos serão recebidos, mas nenhuma sugestão será gerada');
     else suggest.resolveModel?.().catch((err) => console.error(`[ia] não foi possível escolher o modelo: ${err.message}`));
+    transcriber?.resolveModel().catch((err) => console.error(`[transcrição] não foi possível escolher o modelo: ${err.message}`));
     const url = webhookUrl();
     if (!url) {
       console.error('[monitor] PUBLIC_URL desconhecida; não foi possível cadastrar o webhook');
@@ -312,6 +423,7 @@ export function createMonitor({ config, registry, store, suggest }) {
       enabled,
       aiConfigured: Boolean(suggest),
       ai: suggest?.info ? suggest.info() : { provider: 'openrouter', model: null, note: 'defina OPENROUTER_API_KEY na Railway' },
+      transcription: transcriber ? transcriber.info() : { enabled: false, note: 'defina OPENROUTER_API_KEY (e TRANSCRIBE_AUDIO diferente de false)' },
       debounceSeconds: config.debounceSeconds,
       rules: rules.map((r) => ({ instance: r.instance, scope: describeRule(r) })),
       waiting: [...timers.keys()].length,

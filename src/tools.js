@@ -68,7 +68,22 @@ function messageText(m) {
   return undefined;
 }
 
-function formatMessage(m) {
+function callLabel(m) {
+  let c = m.content;
+  if (typeof c === 'string') {
+    try {
+      c = JSON.parse(c);
+    } catch {
+      c = {};
+    }
+  }
+  const secs = Number(c?.duration ?? c?.Duration ?? 0);
+  const dur = secs > 0 ? `, ${secs >= 60 ? `${Math.round(secs / 60)} min` : `${secs} s`}` : '';
+  return `${c?.isVideo ? 'chamada de vídeo' : 'ligação'} ${m.fromMe ? 'feita' : 'recebida'}${dur}`;
+}
+
+function formatMessage(m, transcription) {
+  const isCall = /call/i.test(String(m.messageType || ''));
   return clean({
     id: m.messageid || m.id,
     chat: m.chatid,
@@ -76,7 +91,8 @@ function formatMessage(m) {
     from: m.fromMe ? 'eu' : m.senderName || m.sender,
     senderId: m.fromMe ? undefined : m.sender,
     type: m.messageType,
-    text: messageText(m),
+    text: isCall ? callLabel(m) : messageText(m),
+    transcription: transcription || undefined,
     replyTo: m.quoted || undefined,
     reactionTo: m.reaction || undefined,
     edited: m.edited ? true : undefined,
@@ -120,7 +136,7 @@ const instanceParam = z
   .optional()
   .describe('Nome da instância/número do WhatsApp (ex.: "denis vindi"). Veja whatsapp_status.');
 
-export function createMcpServer({ registry, allowSend, store, monitor }) {
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.1.0' },
     {
@@ -317,23 +333,27 @@ export function createMcpServer({ registry, allowSend, store, monitor }) {
     {
       title: 'Ler mensagens',
       description:
-        'Lê as mensagens de um grupo ou conversa, das mais antigas para as mais recentes dentro da página. offset=0 traz as mais recentes; use nextOffset para voltar no histórico.',
+        'Lê as mensagens de um grupo ou conversa, das mais antigas para as mais recentes dentro da página. offset=0 traz as mais recentes; use nextOffset para voltar no histórico. ' +
+        'Áudios vêm com o texto em "transcription"; ligações aparecem como mensagens do tipo call.',
       inputSchema: {
         chat_id: z.string().describe('Id do grupo (…@g.us) ou do contato (número com DDI ou …@s.whatsapp.net)'),
         instance: instanceParam,
         limit: z.number().int().min(1).max(200).default(30).describe('Quantidade de mensagens'),
         offset: z.number().int().min(0).default(0).describe('0 = mais recentes'),
+        transcribe_audio: z
+          .boolean()
+          .default(true)
+          .describe('Transcrever os áudios (até 15 por chamada; ficam em cache, então ler de novo não custa nada)'),
       },
       annotations: READ,
     },
-    wrap(async ({ chat_id, instance, limit, offset }) => {
+    wrap(async ({ chat_id, instance, limit, offset, transcribe_audio }) => {
       const inst = await registry.get(instance);
       const chatid = toChatId(chat_id);
       const r = await inst.client.findMessages({ chatid, limit, offset });
-      const messages = (r?.messages || [])
-        .slice()
-        .sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))
-        .map(formatMessage);
+      const raw = (r?.messages || []).slice().sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0));
+      const transcripts = transcribe_audio && transcriber ? await transcriber.transcribeAll(inst, raw, 15) : new Map();
+      const messages = raw.map((m) => formatMessage(m, transcripts.get(m.messageid || m.id)));
       return clean({
         instance: inst.name,
         chat: chatid,
@@ -377,6 +397,7 @@ export function createMcpServer({ registry, allowSend, store, monitor }) {
       suggestion: i.suggestion,
       reason: i.reason,
       recentMessages: withContext ? i.context : undefined,
+      privateContext: withContext ? i.relatedContext : undefined,
       sentText: i.sentText,
       decidedAt: i.decidedAt ? fmtTime(Date.parse(i.decidedAt)) : undefined,
       note: i.note,

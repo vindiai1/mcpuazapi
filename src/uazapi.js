@@ -61,8 +61,8 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
 
     groupInfo: (groupjid, { force = false } = {}) => request('POST', '/group/info', { body: { groupjid, force } }),
 
-    findMessages: ({ chatid, id, limit = 50, offset = 0 }) =>
-      request('POST', '/message/find', { body: { chatid, id, limit, offset } }),
+    findMessages: ({ chatid, id, messageType, limit = 50, offset = 0 }) =>
+      request('POST', '/message/find', { body: { chatid, id, messageType, limit, offset } }),
 
     findChats: (filters) => request('POST', '/chat/find', { body: filters }),
 
@@ -76,8 +76,10 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
     addWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'add', ...cfg } }),
     updateWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'update', ...cfg } }),
 
-    download: ({ id, transcribe = false }) =>
-      request('POST', '/message/download', { body: { id, return_link: true, return_base64: false, transcribe } }),
+    download: ({ id, transcribe = false, generate_mp3 }) =>
+      request('POST', '/message/download', {
+        body: { id, return_link: true, return_base64: false, transcribe, ...(generate_mp3 === undefined ? {} : { generate_mp3 }) },
+      }),
   };
 }
 
