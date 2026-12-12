@@ -120,7 +120,7 @@ const instanceParam = z
   .optional()
   .describe('Nome da instância/número do WhatsApp (ex.: "denis vindi"). Veja whatsapp_status.');
 
-export function createMcpServer({ registry, allowSend }) {
+export function createMcpServer({ registry, allowSend, store, monitor }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.1.0' },
     {
@@ -129,7 +129,9 @@ export function createMcpServer({ registry, allowSend }) {
         'list_groups e list_chats buscam em todas as instâncias se "instance" não for informado; o campo "instance" de cada resultado ' +
         'diz em qual número o grupo/conversa está — passe esse valor nas outras ferramentas. ' +
         'Leia mensagens com read_messages usando o id do chat (ex.: 120363...@g.us ou 5511999999999@s.whatsapp.net). ' +
-        'Antes de enviar qualquer mensagem com send_message, mostre o texto ao usuário e confirme o destino e a instância.',
+        'Antes de enviar qualquer mensagem com send_message, mostre o texto ao usuário e confirme o destino e a instância. ' +
+        'Respostas sugeridas automaticamente pelo monitoramento ficam pendentes: liste com list_pending_replies, mostre cada uma ao usuário ' +
+        'e só chame approve_reply depois que ele aprovar explicitamente ("ok") ou ditar um texto editado; "não" = discard_reply.',
     },
   );
 
@@ -360,6 +362,112 @@ export function createMcpServer({ registry, allowSend }) {
       return clean({ fileURL: r?.fileURL, mimetype: r?.mimetype, transcription: r?.transcription });
     }),
   );
+
+  const fmtPending = (i, withContext) =>
+    clean({
+      id: i.id,
+      status: i.status,
+      instance: i.instance,
+      chat: i.chatName || i.chatId,
+      chatId: i.chatId,
+      isGroup: i.isGroup,
+      createdAt: fmtTime(Date.parse(i.createdAt)),
+      summary: i.summary,
+      suggestion: i.suggestion,
+      reason: i.reason,
+      recentMessages: withContext ? i.context : undefined,
+      sentText: i.sentText,
+      decidedAt: i.decidedAt ? fmtTime(Date.parse(i.decidedAt)) : undefined,
+      note: i.note,
+      error: i.error,
+    });
+
+  if (store && monitor) {
+    server.registerTool(
+      'monitor_status',
+      {
+        title: 'Status do monitoramento',
+        description: 'Mostra o que está sendo monitorado em tempo real (instâncias e filtros), quantas sugestões estão pendentes e erros recentes.',
+        inputSchema: {},
+        annotations: READ,
+      },
+      wrap(async () => monitor.status()),
+    );
+
+    server.registerTool(
+      'list_pending_replies',
+      {
+        title: 'Respostas sugeridas pendentes',
+        description:
+          'Lista as respostas que a IA sugeriu para conversas monitoradas e que aguardam aprovação. Mostre ao usuário a conversa, as últimas mensagens e a sugestão. ' +
+          'Use status="all" para ver também as já enviadas/descartadas.',
+        inputSchema: {
+          status: z.enum(['pending', 'sent', 'discarded', 'superseded', 'expired', 'failed', 'all']).default('pending'),
+          include_messages: z.boolean().default(true).describe('Incluir as últimas mensagens da conversa'),
+          limit: z.number().int().min(1).max(100).default(20),
+        },
+        annotations: READ,
+      },
+      wrap(async ({ status, include_messages, limit }) => {
+        const items = store.list({ status, limit });
+        return { count: items.length, replies: items.map((i) => fmtPending(i, include_messages)) };
+      }),
+    );
+
+    server.registerTool(
+      'discard_reply',
+      {
+        title: 'Descartar sugestão',
+        description: 'Descarta uma resposta sugerida (nada é enviado). Use quando o usuário disser "não".',
+        inputSchema: { id: z.string().describe('Id da sugestão (de list_pending_replies)') },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      wrap(async ({ id }) => {
+        const item = store.get(id);
+        if (!item) throw new Error(`Sugestão ${id} não encontrada.`);
+        if (item.status !== 'pending') throw new Error(`Sugestão ${id} não está pendente (status: ${item.status}).`);
+        store.update(id, { status: 'discarded', decidedAt: new Date().toISOString() });
+        return { discarded: true, id };
+      }),
+    );
+
+    if (allowSend) {
+      server.registerTool(
+        'approve_reply',
+        {
+          title: 'Aprovar e enviar sugestão',
+          description:
+            'ENVIA no WhatsApp uma resposta sugerida, pela instância e conversa dela. Só chame depois que o usuário aprovar explicitamente. ' +
+            'Sem "text", envia a sugestão como está ("ok"); com "text", envia o texto editado pelo usuário no lugar.',
+          inputSchema: {
+            id: z.string().describe('Id da sugestão (de list_pending_replies)'),
+            text: z.string().min(1).max(4096).optional().describe('Texto editado pelo usuário (opcional)'),
+            quote_last_message: z.boolean().default(false).describe('Enviar como resposta citando a última mensagem da conversa'),
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        },
+        wrap(async ({ id, text, quote_last_message }) => {
+          const item = store.get(id);
+          if (!item) throw new Error(`Sugestão ${id} não encontrada.`);
+          if (item.status !== 'pending') throw new Error(`Sugestão ${id} não está pendente (status: ${item.status}). Nada foi enviado.`);
+          const finalText = (text || item.suggestion).trim();
+          // marca antes de enviar para evitar envio duplo em chamadas simultâneas
+          store.update(id, { status: 'sending' });
+          try {
+            const inst = await registry.get(item.instance);
+            const r = await inst.client.sendText(
+              clean({ number: item.chatId, text: finalText, replyid: quote_last_message ? item.lastMessageId : undefined, linkPreview: true }),
+            );
+            store.update(id, { status: 'sent', sentText: finalText, edited: Boolean(text), sentMessageId: r?.messageid || r?.id, decidedAt: new Date().toISOString() });
+            return clean({ sent: true, id, instance: item.instance, chat: item.chatName || item.chatId, text: finalText, edited: Boolean(text) || undefined });
+          } catch (err) {
+            store.update(id, { status: 'failed', error: err.message, decidedAt: new Date().toISOString() });
+            throw err;
+          }
+        }),
+      );
+    }
+  }
 
   if (allowSend) {
     server.registerTool(

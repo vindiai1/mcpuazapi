@@ -30,6 +30,32 @@ O admin token é usado apenas para `GET /instance/all` e nunca sai do servidor.
 
 Com `ALLOW_SEND=false` as três últimas ficam desativadas (somente leitura).
 
+## Monitoramento com aprovação
+
+Com `MONITOR_RULES` e `WEBHOOK_SECRET`, o servidor cadastra um webhook (adicional — não apaga
+os existentes) nas instâncias monitoradas e acompanha as mensagens novas:
+
+1. Mensagem nova numa conversa dentro do escopo → espera `DEBOUNCE_SECONDS` (padrão 150 s) sem
+   mensagem nova naquela conversa.
+2. A IA (Claude, via `ANTHROPIC_API_KEY`) lê as últimas 40 mensagens e decide se vale responder;
+   se sim, escreve uma resposta sugerida.
+3. A sugestão fica **pendente**. **Nada é enviado sem aprovação.** No Claude, peça "quais respostas
+   estão pendentes?" — `list_pending_replies` mostra a conversa e a sugestão; responda "ok"
+   (`approve_reply`), "não" (`discard_reply`) ou dite um texto editado (`approve_reply` com `text`).
+4. Se você mesma responder na conversa pelo celular, a sugestão pendente é descartada.
+
+| Ferramenta | O que faz |
+|---|---|
+| `monitor_status` | Escopo monitorado, contadores e erros |
+| `list_pending_replies` | Sugestões aguardando aprovação (com as últimas mensagens) |
+| `approve_reply` | Envia a sugestão (ou o texto editado) |
+| `discard_reply` | Descarta sem enviar |
+
+Escopo (`MONITOR_RULES`): `nome=*` todas as conversas; `nome=groups` todos os grupos;
+`nome=group:texto` grupos com "texto" no nome. Ex.: `denis paraguay=*;denis vindi=group:vindi`.
+
+As sugestões ficam em `DATA_DIR/suggestions.json` (na Railway, um volume em `/data`).
+
 ## Segurança
 
 - **Nenhum segredo fica no código.** Tudo vem de variáveis de ambiente (veja `.env.example`).
@@ -38,6 +64,7 @@ Com `ALLOW_SEND=false` as três últimas ficam desativadas (somente leitura).
 - **Trocar `LOGIN_PASSWORD` ou `AUTH_SECRET` derruba todas as sessões conectadas.**
 - Só aceita redirect para `claude.ai`, `claude.com` e `localhost` (ajustável em `ALLOWED_REDIRECT_HOSTS`).
 - O token da uazapi nunca é enviado ao Claude: fica só no servidor.
+- O webhook só aceita chamadas na URL secreta (`WEBHOOK_SECRET`) **e** com o token de uma instância liberada no corpo.
 
 ## Variáveis de ambiente
 

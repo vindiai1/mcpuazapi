@@ -4,6 +4,9 @@ import { loadConfig } from './config.js';
 import { createOAuth } from './oauth.js';
 import { createInstanceRegistry } from './uazapi.js';
 import { createMcpServer } from './tools.js';
+import { createStore } from './store.js';
+import { createSuggester } from './ai.js';
+import { createMonitor } from './monitor.js';
 
 const config = loadConfig();
 const registry = createInstanceRegistry({
@@ -13,6 +16,9 @@ const registry = createInstanceRegistry({
   allowedNames: config.uazapiInstances,
 });
 const { router: oauthRouter, requireBearer } = createOAuth(config);
+const store = createStore(config.dataDir);
+const suggest = createSuggester({ apiKey: config.anthropicApiKey, model: config.aiModel, extraInstructions: config.aiInstructions });
+const monitor = createMonitor({ config, registry, store, suggest });
 
 const app = express();
 app.set('trust proxy', 1); // Railway fica atrás de um proxy HTTPS
@@ -35,11 +41,12 @@ app.get('/', (_req, res) => {
 });
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
+app.use(monitor.router);
 app.use(oauthRouter);
 
 // Endpoint MCP (Streamable HTTP, modo sem sessão: um servidor por requisição).
 app.post('/mcp', requireBearer, express.json({ limit: '1mb' }), async (req, res) => {
-  const server = createMcpServer({ registry, allowSend: config.allowSend });
+  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
     transport.close();
@@ -72,5 +79,6 @@ app.listen(config.port, () => {
       console.log(`[uazapi] ${list.length} instância(s) disponível(is):`);
       for (const i of list) console.log(`[uazapi]  - "${i.name}" (${i.profileName || 'sem nome de perfil'}) status=${i.status || '?'}`);
     })
-    .catch((err) => console.error(`[uazapi] falha ao listar instâncias: ${err.message}`));
+    .catch((err) => console.error(`[uazapi] falha ao listar instâncias: ${err.message}`))
+    .then(() => monitor.ensureWebhooks());
 });

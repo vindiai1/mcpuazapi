@@ -5,6 +5,9 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const PASSWORD = crypto.randomBytes(12).toString('hex');
 const ADMIN_TOKEN = crypto.randomUUID();
@@ -13,8 +16,13 @@ const nameByToken = Object.fromEntries(Object.entries(TOKENS).map(([n, t]) => [t
 const PORT = 18000 + Math.floor(Math.random() * 1000);
 const BASE = `http://127.0.0.1:${PORT}`;
 const REDIRECT = 'http://localhost:9999/callback';
+const WEBHOOK_SECRET = crypto.randomBytes(16).toString('hex');
+const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpuazapi-test-'));
+const GROUP_NAMES = { '120363000000000001@g.us': 'Vindi - Cliente X', '120363000000000003@g.us': 'Família' };
+const webhooks = { 'denis vindi': [{ id: 'w0', url: 'https://outro-sistema.example/hook', enabled: true, events: ['messages'] }], 'denis paraguay': [] };
+const aiCalls = [];
 const calls = [];
-let mock, child;
+let mock, child, logs = '';
 
 before(async () => {
   mock = http.createServer((req, res) => {
@@ -22,6 +30,11 @@ before(async () => {
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       const json = (o) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(o));
+      if (req.url === '/v1/messages') {
+        aiCalls.push(JSON.parse(body));
+        const reply = { needs_reply: true, reply: 'Olá! Já verifico isso para você.', reason: 'pergunta direta', summary: 'cliente pediu status' };
+        return json({ id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(reply) }], usage: { input_tokens: 1, output_tokens: 1 } });
+      }
       if (req.url === '/instance/all') {
         if (req.headers.admintoken !== ADMIN_TOKEN) return res.writeHead(401).end('{"error":"bad admin token"}');
         return json(Object.entries(TOKENS).map(([name, token]) => ({ name, token, status: 'connected', profileName: name.toUpperCase() })));
@@ -31,7 +44,15 @@ before(async () => {
       if (!inst) return res.writeHead(401).end('{"error":"Invalid token."}');
       if (req.url === '/instance/status') return json({ instance: { status: 'connected', name: inst, token: 'NAO-VAZAR' }, status: { connected: true, loggedIn: true } });
       if (req.url === '/group/list') return json({ groups: [{ JID: inst === 'denis vindi' ? '120363000000000001@g.us' : '120363000000000002@g.us', Name: `Equipe ${inst}`, Participants: null }], pagination: { totalRecords: 1, hasMore: false } });
-      if (req.url === '/group/info') return json({ JID: '120363000000000001@g.us', Name: 'Equipe', Participants: [{ JID: '1@lid', PhoneNumber: '5511999999999@s.whatsapp.net', DisplayName: 'Ana', IsAdmin: true }, { JID: '2@lid', DisplayName: 'Beto' }] });
+      if (req.url === '/webhook' && req.method === 'GET') return json(webhooks[inst] || []);
+      if (req.url === '/webhook' && req.method === 'POST') {
+        const b = JSON.parse(body);
+        if (b.action === 'add') webhooks[inst].push({ id: `w${Date.now()}`, ...b });
+        return json(webhooks[inst]);
+      }
+      const reqBody = body ? JSON.parse(body) : {};
+      if (req.url === '/group/info' && reqBody.groupjid !== '120363000000000001@g.us') return json({ JID: reqBody.groupjid, Name: GROUP_NAMES[reqBody.groupjid] || 'Outro', Participants: [] });
+      if (req.url === '/group/info') return json({ JID: '120363000000000001@g.us', Name: GROUP_NAMES['120363000000000001@g.us'], Participants: [{ JID: '1@lid', PhoneNumber: '5511999999999@s.whatsapp.net', DisplayName: 'Ana', IsAdmin: true }, { JID: '2@lid', DisplayName: 'Beto' }] });
       if (req.url === '/message/find') return json({ messages: [{ messageid: 'B', chatid: '120363000000000001@g.us', senderName: 'Beto', text: 'segunda', messageTimestamp: 1765000100000, fromMe: false, isGroup: true }, { messageid: 'A', senderName: 'Ana', text: 'primeira', messageTimestamp: 1765000000000, fromMe: false, isGroup: true }], pagination: { hasMore: false } });
       if (req.url === '/send/text') return json({ messageid: 'NEW1', chatid: body && JSON.parse(body).number, status: 'Pending' });
       res.writeHead(404).end('{"error":"not found"}');
@@ -47,11 +68,22 @@ before(async () => {
       UAZAPI_INSTANCES: 'denis vindi, denis paraguay',
       LOGIN_PASSWORD: PASSWORD,
       AUTH_SECRET: crypto.randomBytes(32).toString('hex'),
+      PUBLIC_URL: BASE,
+      MONITOR_RULES: 'denis paraguay=*;denis vindi=group:vindi',
+      WEBHOOK_SECRET,
+      DEBOUNCE_SECONDS: '1',
+      DATA_DIR,
+      ANTHROPIC_API_KEY: 'chave-falsa-de-teste',
+      ANTHROPIC_BASE_URL: `http://127.0.0.1:${mock.address().port}`,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   await new Promise((resolve, reject) => {
-    child.stdout.on('data', (d) => d.toString().includes('ouvindo') && resolve());
+    child.stdout.on('data', (d) => {
+      logs += d;
+      if (d.toString().includes('ouvindo')) resolve();
+    });
+    child.stderr.on('data', (d) => (logs += d));
     child.on('exit', (code) => reject(new Error(`servidor saiu: ${code}`)));
   });
 });
@@ -59,6 +91,7 @@ before(async () => {
 after(() => {
   child?.kill();
   mock?.close();
+  fs.rmSync(DATA_DIR, { recursive: true, force: true });
 });
 
 async function oauthLogin() {
@@ -126,7 +159,7 @@ test('fluxo completo', async () => {
 
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['get_group', 'get_media_link', 'list_chats', 'list_group_members', 'list_groups', 'mark_as_read', 'react_to_message', 'read_messages', 'send_message', 'whatsapp_status']);
+  assert.deepEqual(names, ['approve_reply', 'discard_reply', 'get_group', 'get_media_link', 'list_chats', 'list_group_members', 'list_groups', 'list_pending_replies', 'mark_as_read', 'monitor_status', 'react_to_message', 'read_messages', 'send_message', 'whatsapp_status']);
 
   const call = async (name, args) => {
     const r = await rpc(token, 'tools/call', { name, arguments: args });
@@ -163,4 +196,85 @@ test('fluxo completo', async () => {
   assert.deepEqual({ i: sendCall.inst, n: sendCall.body.number, t: sendCall.body.text, r: sendCall.body.replyid }, { i: 'denis vindi', n: '120363000000000001@g.us', t: 'oi', r: 'B' });
   assert.ok(calls.every((c) => c.inst !== 'outra'), 'instância não liberada nunca é usada');
   assert.ok(calls.every((c) => !c.admintoken), 'admin token só é usado em /instance/all');
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const hook = (secret, payload) =>
+  fetch(`${BASE}/webhook/uazapi/${secret}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+const event = (inst, chatid, msg = {}) => ({
+  EventType: 'messages',
+  token: TOKENS[inst],
+  owner: 'x',
+  BaseUrl: 'x',
+  message: { messageid: crypto.randomUUID(), chatid, isGroup: chatid.endsWith('@g.us'), fromMe: false, senderName: 'Cliente', text: 'tem novidade?', messageTimestamp: Date.now(), messageType: 'Conversation', ...msg },
+});
+
+test('monitoramento: webhook, escopo, espera e aprovação', async () => {
+  // webhook foi ADICIONADO (sem apagar o que já existia)
+  for (let i = 0; i < 20 && !webhooks['denis paraguay'].length; i++) await sleep(100);
+  const myUrl = `${BASE}/webhook/uazapi/${WEBHOOK_SECRET}`;
+  assert.ok(webhooks['denis vindi'].some((w) => w.url === 'https://outro-sistema.example/hook'), 'webhook existente preservado');
+  assert.ok(webhooks['denis vindi'].some((w) => w.url === myUrl && w.action === 'add'));
+  assert.ok(webhooks['denis paraguay'].some((w) => w.url === myUrl));
+
+  assert.equal((await hook('segredo-errado', event('denis vindi', '120363000000000001@g.us'))).status, 404);
+  assert.equal((await hook(WEBHOOK_SECRET, { ...event('denis vindi', '120363000000000001@g.us'), token: 'falso' })).status, 200);
+
+  // dentro do escopo: grupo "Vindi - Cliente X" no denis vindi (duas mensagens seguidas = uma sugestão)
+  await hook(WEBHOOK_SECRET, event('denis vindi', '120363000000000001@g.us', { text: 'oi' }));
+  await hook(WEBHOOK_SECRET, event('denis vindi', '120363000000000001@g.us'));
+  // fora do escopo: grupo "Família" e conversa individual no denis vindi
+  await hook(WEBHOOK_SECRET, event('denis vindi', '120363000000000003@g.us'));
+  await hook(WEBHOOK_SECRET, event('denis vindi', '5511988887777@s.whatsapp.net'));
+  // denis paraguay: tudo (conversa individual)
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '595981000000@s.whatsapp.net'));
+  // instância não liberada
+  await hook(WEBHOOK_SECRET, event('outra', '5511000000000@s.whatsapp.net'));
+  await sleep(2500);
+
+  assert.equal(aiCalls.length, 2, `IA chamada 2 vezes (vindi cliente X + paraguay), logs:\n${logs}`);
+  assert.ok(aiCalls.every((c) => c.model === 'claude-opus-5-5' && c.output_config?.format?.type === 'json_schema'));
+  const sendsBefore = calls.filter((c) => c.url === '/send/text').length;
+
+  const token = await oauthLogin();
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    return { error: r.isError ? r.content[0].text : null, data: r.isError ? null : JSON.parse(r.content[0].text) };
+  };
+  const pending = (await call('list_pending_replies', {})).data;
+  assert.equal(pending.count, 2);
+  const vindi = pending.replies.find((r) => r.instance === 'denis vindi');
+  const py = pending.replies.find((r) => r.instance === 'denis paraguay');
+  assert.equal(vindi.chat, 'Vindi - Cliente X');
+  assert.equal(vindi.suggestion, 'Olá! Já verifico isso para você.');
+  assert.ok(vindi.recentMessages.length > 0);
+  assert.equal(calls.filter((c) => c.url === '/send/text').length, sendsBefore, 'nada é enviado sem aprovação');
+
+  // aprova com texto editado
+  const ok = await call('approve_reply', { id: vindi.id, text: 'Oi! Vou conferir e te retorno.' });
+  assert.equal(ok.data.sent, true);
+  const send = calls.filter((c) => c.url === '/send/text').at(-1);
+  assert.deepEqual({ i: send.inst, n: send.body.number, t: send.body.text }, { i: 'denis vindi', n: '120363000000000001@g.us', t: 'Oi! Vou conferir e te retorno.' });
+  assert.match((await call('approve_reply', { id: vindi.id })).error, /não está pendente/);
+
+  // descarta a do paraguay
+  assert.equal((await call('discard_reply', { id: py.id })).data.discarded, true);
+  assert.equal((await call('list_pending_replies', {})).data.count, 0);
+
+  // você responde manualmente: nova sugestão pendente é descartada
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '595981000000@s.whatsapp.net'));
+  await sleep(1500);
+  assert.equal((await call('list_pending_replies', {})).data.count, 1);
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '595981000000@s.whatsapp.net', { fromMe: true }));
+  await sleep(200);
+  assert.equal((await call('list_pending_replies', {})).data.count, 0);
+
+  const st = (await call('monitor_status', {})).data;
+  assert.equal(st.enabled, true);
+  assert.equal(st.aiConfigured, true);
+  assert.ok(!JSON.stringify(st).includes(TOKENS['denis vindi']));
+
+  // persistência: as decisões foram gravadas no arquivo
+  const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'suggestions.json'), 'utf8'));
+  assert.ok(saved.some((i) => i.status === 'sent' && i.edited));
 });

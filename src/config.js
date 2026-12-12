@@ -51,6 +51,18 @@ export function loadConfig() {
       .split(',')
       .map((h) => h.trim().toLowerCase())
       .filter(Boolean),
+    // Monitoramento (webhook + sugestões com aprovação)
+    monitorRules: optional('MONITOR_RULES', ''),
+    webhookSecret: (() => {
+      const v = optional('WEBHOOK_SECRET', '');
+      if (v && v.length < 24) throw new Error('WEBHOOK_SECRET precisa ter pelo menos 24 caracteres.');
+      return v;
+    })(),
+    debounceSeconds: Number(optional('DEBOUNCE_SECONDS', '150')),
+    dataDir: optional('DATA_DIR', './data'),
+    anthropicApiKey: optional('ANTHROPIC_API_KEY', ''),
+    aiModel: optional('AI_MODEL', 'claude-opus-5-5'),
+    aiInstructions: optional('AI_INSTRUCTIONS', ''),
     // Se "false", o servidor só lê (a ferramenta de envio fica desativada).
     allowSend: optional('ALLOW_SEND', 'true').toLowerCase() !== 'false',
   };

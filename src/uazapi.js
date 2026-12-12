@@ -72,6 +72,10 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
 
     markRead: (ids) => request('POST', '/message/markread', { body: { id: ids } }),
 
+    getWebhooks: () => request('GET', '/webhook'),
+    addWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'add', ...cfg } }),
+    updateWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'update', ...cfg } }),
+
     download: ({ id, transcribe = false }) =>
       request('POST', '/message/download', { body: { id, return_link: true, return_base64: false, transcribe } }),
   };
@@ -104,6 +108,7 @@ export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, all
           profileName: inst.profileName,
           status: inst.status,
           number: inst.owner && /^\d+$/.test(String(inst.owner)) ? String(inst.owner) : undefined,
+          token: inst.token, // uso interno (validar webhooks); nunca é devolvido pelas ferramentas
           client: createUazapiClient({ baseUrl, token: inst.token }),
         });
       }
@@ -119,7 +124,7 @@ export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, all
       } catch {
         /* status consultado de novo nas ferramentas */
       }
-      list.push({ name, status, client });
+      list.push({ name, status, token: instanceToken, client });
     }
     return list;
   }
@@ -157,5 +162,10 @@ export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, all
     return name ? [await get(name)] : all();
   }
 
-  return { all, get, select };
+  async function byToken(token) {
+    if (!token) return null;
+    return (await all()).find((i) => i.token === token) || null;
+  }
+
+  return { all, get, select, byToken };
 }
