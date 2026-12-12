@@ -2,8 +2,7 @@
 // do OpenRouter, com cache em disco (cada imagem é lida uma vez só).
 //
 // Modelo: VISION_MODEL (id exato do OpenRouter). Sem ele, o servidor escolhe na lista do
-// OpenRouter um modelo barato que aceita imagem: primeiro um DeepSeek com visão, depois um
-// Gemini Flash, um GPT mini ou um Qwen VL. O id escolhido aparece no log e em monitor_status.
+// OpenRouter o Gemini Flash mais novo com visão (senão um GPT mini ou um Qwen VL). O id escolhido aparece no log e em monitor_status.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -29,9 +28,15 @@ export function pickVision(models) {
       !/:free$|:batch$|:tee$/i.test(m.id),
   );
   const newest = (a, b) => (b.created || 0) - (a.created || 0);
+  const flash = (m) => /^google\/gemini-[\d.]+-flash(?!-lite)/i.test(m.id) && !/image|tts|audio|live/i.test(m.id);
+  const version = (m) => parseFloat((m.id.match(/gemini-([\d.]+)/i) || [])[1] || '0');
+  // 1º: o Gemini Flash mais novo (maior versão; estável antes de preview/exp; depois o mais recente)
+  const flashes = img
+    .filter(flash)
+    .sort((a, b) => version(b) - version(a) || /preview|exp/i.test(a.id) - /preview|exp/i.test(b.id) || newest(a, b));
+  if (flashes.length) return flashes[0];
   const prefs = [
     (m) => /^deepseek\//i.test(m.id),
-    (m) => /^google\/gemini-[\d.]+-flash(?!-lite)/i.test(m.id) && !/preview|exp|image/i.test(m.id),
     (m) => /^openai\/gpt-[\w.]*-mini$/i.test(m.id),
     (m) => /qwen.*vl/i.test(m.id),
   ];
@@ -97,6 +102,8 @@ export function createVision({ apiKey, baseUrl = 'https://openrouter.ai/api/v1',
           if (models.length && !found) console.warn(`[imagem] ATENÇÃO: VISION_MODEL="${model}" não aparece na lista do OpenRouter`);
           resolved = { id: model, name: found?.name || model };
         } else {
+          const flashIds = models.filter((x) => /^google\/gemini-[\d.]+-flash/i.test(x.id) && (x.architecture?.input_modalities || []).includes('image')).map((x) => x.id);
+          if (flashIds.length) console.log(`[imagem] Gemini Flash com visão no OpenRouter: ${flashIds.join(', ')}`);
           const m = pickVision(models);
           if (!m) {
             console.warn('[imagem] nenhum modelo com visão encontrado no OpenRouter; leitura de imagens DESATIVADA');

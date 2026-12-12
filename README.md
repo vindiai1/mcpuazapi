@@ -124,8 +124,8 @@ desliga a transcrição.
 
 Com `OPENROUTER_API_KEY`, imagens (comprovantes, notas, prints de erro) são lidas por um modelo de
 visão do OpenRouter: `read_messages` devolve o conteúdo em `imageContent` e as sugestões usam esse
-conteúdo. O modelo é escolhido automaticamente (DeepSeek com visão, senão Gemini Flash, GPT mini ou
-Qwen VL) ou fixado em `VISION_MODEL`. Cache em `DATA_DIR/images.json`. `READ_IMAGES=false` desliga.
+conteúdo. O modelo é o Gemini Flash mais novo com visão da lista do OpenRouter (escolhido automaticamente;
+o id aparece no log e em `monitor_status`) ou o fixado em `VISION_MODEL`. Cache em `DATA_DIR/images.json`. `READ_IMAGES=false` desliga.
 
 ## Alertas de pagamento
 
