@@ -31,7 +31,8 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
     }
     if (!res.ok) {
       const detail = (data && typeof data === 'object' && (data.error || data.message)) || (typeof data === 'string' ? data.slice(0, 300) : '');
-      throw new UazapiError(`uazapi ${method} ${path} -> HTTP ${res.status}${detail ? `: ${detail}` : ''}`, res.status, data);
+      const hint = res.status === 503 ? ' (o número provavelmente está desconectado do WhatsApp: reconecte pelo QR code no painel da uazapi; veja whatsapp_status)' : '';
+      throw new UazapiError(`uazapi ${method} ${path} -> HTTP ${res.status}${detail ? `: ${detail}` : ''}${hint}`, res.status, data);
     }
     return data;
   }
