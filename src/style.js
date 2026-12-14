@@ -103,7 +103,7 @@ export function createStyles({ dataDir, apiKey, baseUrl = 'https://openrouter.ai
       body: JSON.stringify({
         model: m?.id,
         temperature: 0.2,
-        max_tokens: 1500,
+        max_tokens: 4000,
         messages: [
           { role: 'system', content: STYLE_PROMPT },
           { role: 'user', content: `Número: ${label}\n\n<mensagens_de_denis>\n${samples.join('\n')}\n</mensagens_de_denis>` },
@@ -113,14 +113,16 @@ export function createStyles({ dataDir, apiKey, baseUrl = 'https://openrouter.ai
     });
     const body = await res.json().catch(() => null);
     if (!res.ok || body?.error) throw new Error(`OpenRouter: ${body?.error?.message || `HTTP ${res.status}`}`);
-    const text = String(body?.choices?.[0]?.message?.content || '').trim();
-    const lines = text
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith('-'))
+    const choice = body?.choices?.[0];
+    const text = String(choice?.message?.content || '').trim();
+    const raw = text.split('\n').map((l) => l.trim()).filter(Boolean);
+    const bullet = /^([-*•·]|\d+[.)])\s+/;
+    const picked = (raw.some((l) => bullet.test(l)) ? raw.filter((l) => bullet.test(l)) : raw)
+      .map((l) => `- ${l.replace(bullet, '').replace(/\*\*/g, '').trim()}`)
+      .filter((l) => l.length > 4)
       .slice(0, 16);
-    if (!lines.length) throw new Error('A IA não devolveu um perfil de estilo.');
-    return lines.join('\n');
+    if (!picked.length) throw new Error(`A IA não devolveu um perfil de estilo (finish_reason=${choice?.finish_reason || '?'}).`);
+    return picked.join('\n');
   }
 
   async function learn(inst) {
