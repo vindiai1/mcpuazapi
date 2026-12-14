@@ -65,7 +65,7 @@ export function createStyles({ dataDir, apiKey, baseUrl = 'https://openrouter.ai
   const learning = new Set();
 
   // Junta mensagens recentes digitadas por Denis nesta instância (grupos e privados).
-  async function collect(inst, { chats = 40, perChat = 60, max = 400 } = {}) {
+  async function collect(inst, { chats = 40, perChat = 60, max = 250 } = {}) {
     const r = await inst.client.findChats({ sort: '-wa_lastMsgTimestamp', limit: chats, offset: 0, compact: true });
     const list = r?.chats || [];
     const samples = [];
@@ -103,7 +103,8 @@ export function createStyles({ dataDir, apiKey, baseUrl = 'https://openrouter.ai
       body: JSON.stringify({
         model: m?.id,
         temperature: 0.2,
-        max_tokens: 4000,
+        max_tokens: 8000,
+        reasoning: { effort: 'low' },
         messages: [
           { role: 'system', content: STYLE_PROMPT },
           { role: 'user', content: `Número: ${label}\n\n<mensagens_de_denis>\n${samples.join('\n')}\n</mensagens_de_denis>` },
