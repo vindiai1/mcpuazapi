@@ -8,8 +8,47 @@ export class UazapiError extends Error {
   }
 }
 
-export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
-  async function request(method, path, { body, query, timeoutMs: perCall } = {}) {
+// Chamadas que só leem: podem ser repetidas com segurança em 429/5xx.
+// Envios nunca se repetem, porque um envio com timeout pode já ter saído.
+const READ_PATHS = new Set([
+  '/group/list', '/group/info', '/message/find', '/chat/find', '/chat/details', '/chat/check',
+  '/message/status', '/message/download', '/instance/status', '/labels', '/webhook',
+]);
+const MIN_GAP_MS = Number(process.env.UAZAPI_MIN_GAP_MS || 150);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000, minGapMs = MIN_GAP_MS, retryBaseMs = 500 }) {
+  // Fila por token: no mínimo minGapMs entre chamadas (a uazapi aceita ~10 por segundo).
+  let last = Promise.resolve();
+  let lastAt = 0;
+  function slot() {
+    const turn = last.then(async () => {
+      const wait = lastAt + minGapMs - Date.now();
+      if (wait > 0) await sleep(wait);
+      lastAt = Date.now();
+    });
+    last = turn.catch(() => {});
+    return turn;
+  }
+
+  async function request(method, path, opts = {}) {
+    const canRetry = method === 'GET' || READ_PATHS.has(path);
+    for (let attempt = 0; ; attempt++) {
+      await slot();
+      try {
+        return await once(method, path, opts);
+      } catch (err) {
+        const status = err instanceof UazapiError ? err.status : 0;
+        // 503 = número desconectado: repetir não ajuda.
+        const retryable = canRetry && attempt < 3 && (status === 429 || (status >= 500 && status !== 503));
+        if (!retryable) throw err;
+        const after = Number(err.retryAfter);
+        await sleep(after > 0 ? Math.min(after * 1000, 10_000) : retryBaseMs * 2 ** attempt);
+      }
+    }
+  }
+
+  async function once(method, path, { body, query, timeoutMs: perCall } = {}) {
     const url = new URL(baseUrl + path);
     if (query) for (const [k, v] of Object.entries(query)) if (v !== undefined) url.searchParams.set(k, String(v));
     const res = await fetch(url, {
@@ -32,7 +71,9 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
     if (!res.ok) {
       const detail = (data && typeof data === 'object' && (data.error || data.message)) || (typeof data === 'string' ? data.slice(0, 300) : '');
       const hint = res.status === 503 ? ' (o número provavelmente está desconectado do WhatsApp: reconecte pelo QR code no painel da uazapi; veja whatsapp_status)' : '';
-      throw new UazapiError(`uazapi ${method} ${path} -> HTTP ${res.status}${detail ? `: ${detail}` : ''}${hint}`, res.status, data);
+      const e = new UazapiError(`uazapi ${method} ${path} -> HTTP ${res.status}${detail ? `: ${detail}` : ''}${hint}`, res.status, data);
+      e.retryAfter = res.headers.get('retry-after');
+      throw e;
     }
     return data;
   }
@@ -90,6 +131,19 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
     archiveChat: (number, archive) => request('POST', '/chat/archive', { body: { number, archive } }),
     muteChat: (number, hours) => request('POST', '/chat/mute', { body: { number, muteEndTime: hours } }),
     labels: () => request('GET', '/labels'),
+
+    // Menu interativo: type = button | list | poll. choices segue o formato da uazapi
+    // (botão/lista: "texto|id"; seção de lista: "[Seção]"; enquete: só o texto da opção).
+    sendMenu: (payload) => request('POST', '/send/menu', { body: payload }),
+    // Fixar ou desafixar uma mensagem (duration em dias: 1, 7 ou 30).
+    pinMessage: ({ id, pin, duration }) => request('POST', '/message/pin', { body: { id, pin, ...(pin ? { duration } : {}) } }),
+    // Confirmações de entrega e leitura de uma mensagem enviada.
+    messageStatus: ({ id, limit = 50 }) => request('POST', '/message/status', { body: { id, limit } }),
+    // Participantes de grupo: add | remove | promote | demote | approve | reject.
+    updateParticipants: ({ groupjid, action, participants }) =>
+      request('POST', '/group/updateParticipants', { body: { groupjid, action, participants } }),
+    // Salva um contato na agenda do número (o campo muda entre versões: manda os dois).
+    addContact: ({ number, name }) => request('POST', '/contact/add', { body: { number, phone: number, name } }),
 
     getWebhooks: () => request('GET', '/webhook'),
     addWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'add', ...cfg } }),

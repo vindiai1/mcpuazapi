@@ -33,12 +33,19 @@ O admin token é usado apenas para `GET /instance/all` e nunca sai do servidor.
 | `send_media` | Envia imagem, vídeo, áudio, áudio de voz, documento ou figurinha a partir de um link |
 | `send_location` / `send_contact` | Envia localização ou cartão de contato |
 | `update_chat` | Marca a conversa como lida, fixa, arquiva ou silencia (não envia nada) |
+| `send_menu` | Botões de resposta rápida, lista de opções ou enquete |
+| `pin_message` | Fixa ou desafixa uma mensagem na conversa ou no grupo (1, 7 ou 30 dias) |
+| `update_group_members` | Adiciona, remove, promove, tira de admin, aprova ou recusa pedidos no grupo |
+| `save_contact` | Salva um número na agenda do WhatsApp (não envia nada) |
+| `message_status` | Quem recebeu e quem leu uma mensagem enviada |
 | `chat_details` | Detalhes de um contato ou grupo (nome salvo, etiquetas, não lidas) |
 | `check_numbers` | Verifica se números têm WhatsApp |
 | `list_labels` | Etiquetas do WhatsApp Business |
 | `get_style` / `learn_style` / `save_style` | Jeito de escrever de Denis em cada número, usado nas sugestões |
 
-`send_message` também aceita `typing_seconds` para mostrar "digitando..." antes de enviar.
+`send_message` também aceita `typing_seconds` para mostrar "digitando..." antes de enviar. `send_media` aceita `file_url` ou `file_base64` (com `mime_type`), para mandar um arquivo gerado na hora sem link público.
+
+As chamadas à uazapi passam por uma fila por número, com no mínimo `UAZAPI_MIN_GAP_MS` (padrão 150 ms) entre elas. Leituras são repetidas até 3 vezes em erro 429 ou 5xx (respeitando `Retry-After`); envios nunca são repetidos, porque um envio com timeout pode já ter saído.
 
 Com `ALLOW_SEND=false` as três últimas ficam desativadas (somente leitura).
 

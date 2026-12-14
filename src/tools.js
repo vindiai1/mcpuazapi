@@ -143,7 +143,7 @@ const instanceParam = z
 
 export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles }) {
   const server = new McpServer(
-    { name: 'whatsapp-uazapi', version: '1.2.0' },
+    { name: 'whatsapp-uazapi', version: '1.3.0' },
     {
       instructions:
         'Acesso ao WhatsApp via uazapi, com uma ou mais instâncias (números). whatsapp_status lista as instâncias. ' +
@@ -878,6 +878,26 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
     }),
   );
 
+  server.registerTool(
+    'message_status',
+    {
+      title: 'Entregue e lida?',
+      description:
+        'Mostra quem recebeu e quem leu uma mensagem enviada por este número (em grupo, por participante). Não envia nada.',
+      inputSchema: {
+        message_id: z.string().describe('Id da mensagem enviada por este número'),
+        instance: instanceParam,
+      },
+      annotations: READ,
+    },
+    wrap(async ({ message_id, instance }) => {
+      const inst = await registry.get(instance);
+      const r = await inst.client.messageStatus({ id: message_id });
+      const list = Array.isArray(r) ? r : r?.receipts || r?.status || r?.messages || r;
+      return clean({ instance: inst.name, message_id, receipts: list });
+    }),
+  );
+
   if (allowSend) {
     const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
     const sent = (inst, r) =>
@@ -928,12 +948,18 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       {
         title: 'Enviar imagem, vídeo, áudio ou documento',
         description:
-          'Envia um arquivo a partir de um link público (https). Tipos: image, video, audio, ptt (áudio de voz), document, sticker. ' +
+          'Envia um arquivo a partir de um link público (https) ou em base64. Tipos: image, video, audio, ptt (áudio de voz), document, sticker. ' +
           'Mostre ao usuário o destino, o arquivo e a legenda e só envie depois do ok dele.',
         inputSchema: {
           chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
           type: z.enum(['image', 'video', 'audio', 'ptt', 'document', 'sticker']),
-          file_url: z.string().url().describe('Link público do arquivo'),
+          file_url: z.string().url().optional().describe('Link público do arquivo'),
+          file_base64: z
+            .string()
+            .max(20_000_000)
+            .optional()
+            .describe('Arquivo em base64, quando não há link público (ex.: um PDF gerado agora). Use este ou file_url.'),
+          mime_type: z.string().max(100).optional().describe('Tipo do arquivo em base64, ex.: application/pdf, image/png'),
           caption: z.string().max(1024).optional().describe('Legenda (aceita *negrito*, _itálico_)'),
           file_name: z.string().max(200).optional().describe('Nome do arquivo, para documentos (ex.: relatorio.pdf)'),
           reply_to_message_id: z.string().optional().describe('Id da mensagem a ser respondida/citada'),
@@ -941,10 +967,26 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         },
         annotations: WRITE,
       },
-      wrap(async ({ chat_id, type, file_url, caption, file_name, reply_to_message_id, instance }) => {
+      wrap(async ({ chat_id, type, file_url, file_base64, mime_type, caption, file_name, reply_to_message_id, instance }) => {
+        if (!file_url === !file_base64) throw new Error('Informe file_url ou file_base64 (um dos dois).');
+        let file = file_url;
+        if (file_base64) {
+          const b64 = file_base64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+          const mime = mime_type || (file_base64.match(/^data:([^;]+);base64,/) || [])[1] || 'application/octet-stream';
+          file = `data:${mime};base64,${b64}`;
+        }
         const inst = await registry.get(instance);
         const r = await inst.client.sendMedia(
-          clean({ number: toChatId(chat_id), type, file: file_url, text: caption, caption, docName: file_name, replyid: reply_to_message_id }),
+          clean({
+            number: toChatId(chat_id),
+            type,
+            file,
+            mimetype: file_base64 ? file.slice(5, file.indexOf(';')) : undefined,
+            text: caption,
+            caption,
+            docName: file_name,
+            replyid: reply_to_message_id,
+          }),
         );
         return sent(inst, r);
       }),
@@ -989,6 +1031,126 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         const inst = await registry.get(instance);
         const r = await inst.client.sendContact({ number: toChatId(chat_id), fullName: full_name, phoneNumber: String(phone).replace(/\D/g, '') });
         return sent(inst, r);
+      }),
+    );
+
+    server.registerTool(
+      'send_menu',
+      {
+        title: 'Enviar botões, lista ou enquete',
+        description:
+          'Envia uma mensagem interativa: botões de resposta rápida (button), lista de opções (list) ou enquete (poll). ' +
+          'Os toques e votos chegam como mensagens normais na conversa. Mostre ao usuário o texto, as opções e o destino e só envie depois do ok dele.',
+        inputSchema: {
+          chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
+          type: z.enum(['button', 'list', 'poll']),
+          text: z.string().min(1).max(4096).describe('Texto principal (aceita *negrito*)'),
+          options: z
+            .array(z.string().min(1).max(100))
+            .min(1)
+            .max(12)
+            .describe('Opções. Botões: até 3. Enquete: 2 a 12. Lista: itens; uma linha "[Nome da seção]" abre uma seção.'),
+          footer: z.string().max(60).optional().describe('Rodapé pequeno (botões e lista)'),
+          list_button: z.string().max(20).optional().describe('Texto do botão que abre a lista (só para list), ex.: "Ver opções"'),
+          multiple_answers: z.boolean().optional().describe('Enquete: permitir votar em mais de uma opção (padrão: não)'),
+          instance: instanceParam,
+        },
+        annotations: WRITE,
+      },
+      wrap(async ({ chat_id, type, text, options, footer, list_button, multiple_answers, instance }) => {
+        if (type === 'button' && options.length > 3) throw new Error('Botões: no máximo 3 opções.');
+        if (type === 'poll' && options.length < 2) throw new Error('Enquete: pelo menos 2 opções.');
+        const slug = (t) =>
+          t
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '_')
+            .replace(/^_|_$/g, '')
+            .slice(0, 40) || 'opcao';
+        const choices =
+          type === 'poll'
+            ? options
+            : options.map((o) => (/^\[.*\]$/.test(o) || o.includes('|') ? o : `${o}|${slug(o)}`));
+        const inst = await registry.get(instance);
+        const r = await inst.client.sendMenu(
+          clean({
+            number: toChatId(chat_id),
+            type,
+            text,
+            choices,
+            footerText: type === 'poll' ? undefined : footer,
+            listButton: type === 'list' ? list_button || 'Ver opções' : undefined,
+            selectableCount: type === 'poll' ? (multiple_answers ? options.length : 1) : undefined,
+          }),
+        );
+        return sent(inst, r);
+      }),
+    );
+
+    server.registerTool(
+      'pin_message',
+      {
+        title: 'Fixar mensagem na conversa',
+        description:
+          'Fixa (ou desafixa) uma mensagem no topo da conversa ou do grupo, para todos verem. Confirme com o usuário antes.',
+        inputSchema: {
+          message_id: z.string().describe('Id da mensagem'),
+          pin: z.boolean().default(true).describe('true fixa, false desafixa'),
+          days: z.enum(['1', '7', '30']).default('7').describe('Por quanto tempo fica fixada'),
+          instance: instanceParam,
+        },
+        annotations: { ...WRITE, idempotentHint: true },
+      },
+      wrap(async ({ message_id, pin, days, instance }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.pinMessage({ id: message_id, pin, duration: Number(days) });
+        return clean({ pinned: pin, days: pin ? Number(days) : undefined, instance: inst.name, message_id, status: r?.status });
+      }),
+    );
+
+    server.registerTool(
+      'update_group_members',
+      {
+        title: 'Gerenciar participantes do grupo',
+        description:
+          'Adiciona, remove, promove a admin, tira de admin, aprova ou recusa pedidos de entrada num grupo (o número precisa ser admin). ' +
+          'Isso aparece para o grupo todo: diga ao usuário quem e o quê e só faça depois do ok dele.',
+        inputSchema: {
+          group_id: z.string().describe('Id do grupo (…@g.us)'),
+          action: z.enum(['add', 'remove', 'promote', 'demote', 'approve', 'reject']),
+          participants: z.array(z.string()).min(1).max(50).describe('Números com DDI'),
+          instance: instanceParam,
+        },
+        annotations: { ...WRITE, destructiveHint: true },
+      },
+      wrap(async ({ group_id, action, participants, instance }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.updateParticipants({
+          groupjid: toChatId(group_id),
+          action,
+          participants: participants.map((n) => (String(n).includes('@') ? n : String(n).replace(/\D/g, ''))),
+        });
+        return clean({ done: true, instance: inst.name, group_id: toChatId(group_id), action, result: r?.participants || r?.result || r });
+      }),
+    );
+
+    server.registerTool(
+      'save_contact',
+      {
+        title: 'Salvar contato na agenda',
+        description: 'Salva um número na agenda do próprio WhatsApp com um nome. Não envia nada para ninguém.',
+        inputSchema: {
+          phone: z.string().describe('Telefone com DDI'),
+          name: z.string().min(1).max(100),
+          instance: instanceParam,
+        },
+        annotations: { ...WRITE, openWorldHint: false, idempotentHint: true },
+      },
+      wrap(async ({ phone, name, instance }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.addContact({ number: String(phone).replace(/\D/g, ''), name });
+        return clean({ saved: true, instance: inst.name, phone: String(phone).replace(/\D/g, ''), name, status: r?.status });
       }),
     );
 

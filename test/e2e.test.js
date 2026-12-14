@@ -29,6 +29,7 @@ const historyStored = [{ messageid: 'H4', chatid: 'H1@g.us', senderName: 'GIBA',
 const nextAiReply = [];
 const ANA = '5511999999999@s.whatsapp.net';
 const calls = [];
+const flaky = {};
 let mock, child, logs = '';
 
 before(async () => {
@@ -146,6 +147,17 @@ before(async () => {
       if (req.url === '/chat/details') return json({ wa_chatid: reqBody.number, wa_contactName: 'Ana', wa_isBusiness: true, wa_unreadCount: 2, wa_isPinned: false });
       if (req.url === '/chat/check') return json(reqBody.numbers.map((n) => ({ query: n, isInWhatsapp: true, jid: `${n}@s.whatsapp.net` })));
       if (req.url === '/labels') return json([{ id: '1', name: 'Cliente' }]);
+      if (req.url === '/message/status') {
+        flaky[reqBody.id] = (flaky[reqBody.id] || 0) + 1;
+        if (reqBody.id === 'FLAKY' && flaky[reqBody.id] === 1) return res.writeHead(500).end('{"error":"tente de novo"}');
+        return json([{ participant: '5511999999999@s.whatsapp.net', delivered: true, read: true }]);
+      }
+      if (req.url === '/send/menu') {
+        if (reqBody.text === 'FALHA') return res.writeHead(500).end('{"error":"falhou"}');
+        return json({ messageid: 'NEW3', chatid: reqBody.number, status: 'Pending' });
+      }
+      if (['/message/pin', '/contact/add'].includes(req.url)) return json({ status: 'ok' });
+      if (req.url === '/group/updateParticipants') return json({ participants: reqBody.participants.map((p) => ({ jid: p, status: 200 })) });
       if (req.url === '/send/text') return json({ messageid: 'NEW1', chatid: body && JSON.parse(body).number, status: 'Pending' });
       res.writeHead(404).end('{"error":"not found"}');
     });
@@ -169,6 +181,7 @@ before(async () => {
       KNOWLEDGE_TESTE_ENV: 'Crown Mobile | * | denis paraguay\n\nTransferência PY → SP: Logística > Nova transferência.',
       DATA_DIR,
       STYLE_AUTO_LEARN: 'false',
+      UAZAPI_MIN_GAP_MS: '20',
       OPENROUTER_API_KEY: 'chave-falsa-de-teste',
       OPENROUTER_BASE_URL: `http://127.0.0.1:${mock.address().port}/openrouter`,
     },
@@ -256,7 +269,7 @@ test('fluxo completo', async () => {
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, ['approve_reply', 'chat_details', 'check_numbers', 'delete_knowledge', 'delete_message', 'discard_reply', 'dismiss_alert', 'edit_message',
-      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'monitor_status', 'react_to_message', 'read_messages', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_message', 'update_chat', 'whatsapp_status']);
+      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'message_status', 'monitor_status', 'pin_message', 'react_to_message', 'read_messages', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'update_chat', 'update_group_members', 'whatsapp_status']);
   globalThis.__token = token;
 
   const call = async (name, args) => {
@@ -636,4 +649,54 @@ test('novas funções: editar, apagar, mídia, conversas e estilo por número', 
   const sys = aiCalls.at(-1).messages[0].content;
   assert.match(sys, /<estilo_de_denis>[\s\S]*Quase nunca usa emoji/);
   assert.match(sys, /fico à disposição/);
+});
+
+test('funções do atendimento: menu, fixar, leitura, participantes, contato, base64 e repetição', async () => {
+  const token = globalThis.__token;
+  const raw = (name, args) => rpc(token, 'tools/call', { name, arguments: args });
+  const call = async (name, args) => {
+    const r = await raw(name, args);
+    assert.ok(!r.isError, r.content?.[0]?.text);
+    return JSON.parse(r.content[0].text);
+  };
+  const last = (url) => calls.filter((c) => c.url === url).at(-1);
+  const count = (url) => calls.filter((c) => c.url === url).length;
+
+  const btn = await call('send_menu', { chat_id: '5511999999999', type: 'button', text: 'Confirma o pedido?', options: ['✅ Confirmo', 'Quero mudar'], footer: 'Crown', instance: 'vindi' });
+  assert.equal(btn.id, 'NEW3');
+  assert.deepEqual(last('/send/menu').body, { number: '5511999999999@s.whatsapp.net', type: 'button', text: 'Confirma o pedido?', choices: ['✅ Confirmo|confirmo', 'Quero mudar|quero_mudar'], footerText: 'Crown' });
+  await call('send_menu', { chat_id: '120363000000000000@g.us', type: 'poll', text: 'Melhor dia?', options: ['Seg', 'Ter', 'Qua'], multiple_answers: true, instance: 'vindi' });
+  assert.deepEqual({ c: last('/send/menu').body.choices, s: last('/send/menu').body.selectableCount, f: last('/send/menu').body.footerText }, { c: ['Seg', 'Ter', 'Qua'], s: 3, f: undefined });
+  await call('send_menu', { chat_id: '5511999999999', type: 'list', text: 'Escolha', options: ['[Produtos]', 'Capa', 'Película|pel1'], instance: 'vindi' });
+  assert.deepEqual({ c: last('/send/menu').body.choices, b: last('/send/menu').body.listButton }, { c: ['[Produtos]', 'Capa|capa', 'Película|pel1'], b: 'Ver opções' });
+  const tooMany = await raw('send_menu', { chat_id: '5511999999999', type: 'button', text: 'x', options: ['a', 'b', 'c', 'd'], instance: 'vindi' });
+  assert.ok(tooMany.isError && /no máximo 3/.test(tooMany.content[0].text));
+
+  // envio nunca é repetido, mesmo com erro 500
+  const before = count('/send/menu');
+  const failed = await raw('send_menu', { chat_id: '5511999999999', type: 'button', text: 'FALHA', options: ['a'], instance: 'vindi' });
+  assert.ok(failed.isError);
+  assert.equal(count('/send/menu') - before, 1);
+
+  await call('pin_message', { message_id: 'NEW3', days: '30', instance: 'vindi' });
+  assert.deepEqual(last('/message/pin').body, { id: 'NEW3', pin: true, duration: 30 });
+  await call('pin_message', { message_id: 'NEW3', pin: false, instance: 'vindi' });
+  assert.deepEqual(last('/message/pin').body, { id: 'NEW3', pin: false });
+
+  // leitura é repetida quando a uazapi devolve 500
+  const st = await call('message_status', { message_id: 'FLAKY', instance: 'vindi' });
+  assert.equal(st.receipts[0].read, true);
+  assert.equal(flaky.FLAKY, 2);
+
+  const grp = await call('update_group_members', { group_id: '120363000000000000@g.us', action: 'approve', participants: ['+55 11 98888-7777'], instance: 'vindi' });
+  assert.equal(grp.action, 'approve');
+  assert.deepEqual(last('/group/updateParticipants').body, { groupjid: '120363000000000000@g.us', action: 'approve', participants: ['5511988887777'] });
+
+  await call('save_contact', { phone: '+55 11 98888-7777', name: 'Carla Crown', instance: 'vindi' });
+  assert.deepEqual(last('/contact/add').body, { number: '5511988887777', phone: '5511988887777', name: 'Carla Crown' });
+
+  await call('send_media', { chat_id: '5511999999999', type: 'document', file_base64: 'JVBERi0xLjQK', mime_type: 'application/pdf', file_name: 'pedido.pdf', instance: 'vindi' });
+  assert.deepEqual({ f: last('/send/media').body.file, m: last('/send/media').body.mimetype }, { f: 'data:application/pdf;base64,JVBERi0xLjQK', m: 'application/pdf' });
+  const both = await raw('send_media', { chat_id: '5511999999999', type: 'image', instance: 'vindi' });
+  assert.ok(both.isError && /file_url ou file_base64/.test(both.content[0].text));
 });
