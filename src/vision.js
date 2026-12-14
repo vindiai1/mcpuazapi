@@ -159,16 +159,22 @@ export function createVision({ apiKey, baseUrl = 'https://openrouter.ai/api/v1',
     });
   }
 
-  async function doDescribe(inst, msgId, caption, kind = 'image', fileName = '') {
+  async function doDescribe(inst, msgId, caption, kind = 'image', fileName = '', directUrl = '') {
     const m = await resolveModel();
     if (!m.id) return null;
-    const dl = await inst.client.download({ id: msgId });
-    if (!dl?.fileURL) throw new Error('a uazapi não devolveu o arquivo');
-    const res = await fetch(dl.fileURL, { signal: AbortSignal.timeout(60000) });
+    let dl = null;
+    try {
+      dl = await inst.client.download({ id: msgId });
+    } catch (err) {
+      if (!directUrl) throw err; // mensagem antiga que não ficou salva: usa o link que veio nela
+    }
+    const url = dl?.fileURL || directUrl;
+    if (!url) throw new Error('a uazapi não devolveu o arquivo');
+    const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
     if (!res.ok) throw new Error(`download do arquivo falhou (HTTP ${res.status})`);
     const bytes = Buffer.from(await res.arrayBuffer());
     if (bytes.length > (kind === 'pdf' ? MAX_PDF_BYTES : MAX_BYTES)) throw new Error('arquivo grande demais');
-    const mime = (dl.mimetype || res.headers.get('content-type') || (kind === 'pdf' ? 'application/pdf' : 'image/jpeg')).split(';')[0];
+    const mime = (dl?.mimetype || res.headers.get('content-type') || (kind === 'pdf' ? 'application/pdf' : 'image/jpeg')).split(';')[0];
     const prompt = kind === 'pdf' ? PDF_PROMPT : PROMPT;
     const media =
       kind === 'pdf'
@@ -207,7 +213,7 @@ export function createVision({ apiKey, baseUrl = 'https://openrouter.ai/api/v1',
     const failedAt = failures.get(key);
     if (failedAt && Date.now() - failedAt < FAIL_RETRY_MS) return null;
     if (inflight.has(key)) return inflight.get(key);
-    const p = limited(() => doDescribe(inst, msgId, caption, kind, docMeta(message).name))
+    const p = limited(() => doDescribe(inst, msgId, caption, kind, docMeta(message).name, message.fileURL))
       .then((text) => {
         if (!text) return null;
         cache[key] = { text, model: resolved?.id, at: new Date().toISOString() };
@@ -226,8 +232,11 @@ export function createVision({ apiKey, baseUrl = 'https://openrouter.ai/api/v1',
     return p;
   }
 
-  async function describeAll(inst, messages, max = 6, captionOf = () => '') {
-    const imgs = messages.filter(isImage).slice(-max);
+  const isCached = (inst, m) => Boolean(cache[`${inst.name}|${m.messageid || m.id}`]);
+  const pick = (inst, list, max, spread) => (spread ? [...list.filter((m) => isCached(inst, m)), ...list.filter((m) => !isCached(inst, m)).slice(0, max)] : list.slice(-max));
+
+  async function describeAll(inst, messages, max = 6, captionOf = () => '', { spread = false } = {}) {
+    const imgs = pick(inst, messages.filter(isImage), max, spread);
     const map = new Map();
     await Promise.all(
       imgs.map(async (m) => {
@@ -239,8 +248,8 @@ export function createVision({ apiKey, baseUrl = 'https://openrouter.ai/api/v1',
   }
 
   // PDFs (notas, pedidos): mesmo cache das imagens
-  async function readDocuments(inst, messages, max = 5, captionOf = () => '') {
-    const docs = messages.filter(isPdf).slice(-max);
+  async function readDocuments(inst, messages, max = 5, captionOf = () => '', { spread = false } = {}) {
+    const docs = pick(inst, messages.filter(isPdf), max, spread);
     const map = new Map();
     await Promise.all(
       docs.map(async (m) => {

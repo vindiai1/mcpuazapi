@@ -180,12 +180,18 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
     return { text: String(body?.choices?.[0]?.message?.content ?? '').trim() };
   }
 
-  async function doTranscribe(inst, msgId) {
+  async function doTranscribe(inst, msgId, directUrl) {
     const m = await resolveModel();
     if (!m.id) return null;
-    const dl = await inst.client.download({ id: msgId, generate_mp3: true });
-    if (!dl?.fileURL) throw new Error('a uazapi não devolveu o arquivo do áudio');
-    const res = await fetch(dl.fileURL, { signal: AbortSignal.timeout(60000) });
+    let url;
+    try {
+      url = (await inst.client.download({ id: msgId, generate_mp3: true }))?.fileURL;
+    } catch (err) {
+      if (!directUrl) throw err; // mensagem antiga que não ficou salva: usa o link que veio nela
+    }
+    url = url || directUrl;
+    if (!url) throw new Error('a uazapi não devolveu o arquivo do áudio');
+    const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
     if (!res.ok) throw new Error(`download do áudio falhou (HTTP ${res.status})`);
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (bytes.length > MAX_BYTES) throw new Error('áudio grande demais para transcrever');
@@ -218,7 +224,7 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
     const failedAt = failures.get(key);
     if (failedAt && Date.now() - failedAt < FAIL_RETRY_MS) return null;
     if (inflight.has(key)) return inflight.get(key);
-    const p = limited(() => doTranscribe(inst, msgId))
+    const p = limited(() => doTranscribe(inst, msgId, message.fileURL))
       .then((text) => {
         if (text == null) return null;
         cache[key] = { text, model: resolved?.id, at: new Date().toISOString() };
@@ -238,8 +244,11 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
   }
 
   // Transcreve os áudios de uma lista de mensagens (os mais recentes primeiro, até `max`).
-  async function transcribeAll(inst, messages, max = 10) {
-    const audios = messages.filter(isAudio).slice(-max);
+  // spread: todos os já transcritos (cache, grátis) + até `max` novos, dos mais antigos para os mais novos
+  async function transcribeAll(inst, messages, max = 10, { spread = false } = {}) {
+    const all = messages.filter(isAudio);
+    const cached = (m) => Boolean(cache[`${inst.name}|${m.messageid || m.id}`]);
+    const audios = spread ? [...all.filter(cached), ...all.filter((m) => !cached(m)).slice(0, max)] : all.slice(-max);
     const map = new Map();
     await Promise.all(
       audios.map(async (m) => {

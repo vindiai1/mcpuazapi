@@ -99,11 +99,17 @@ before(async () => {
       if (req.url === '/message/history-sync') {
         historyCalls.push(reqBody);
         const page = reqBody.messageid === 'H3'
-          ? { messages: [{ messageid: 'H1', chatid: 'H1@g.us', senderName: 'GIBA', messageType: 'DocumentMessage', content: { fileName: 'nota-4521.pdf', mimetype: 'application/pdf' }, messageTimestamp: 1761998400000 }], has_more: false, next_request: null, status: 'completed' }
+          ? { messages: [
+            { messageid: 'H1', chatid: 'H1@g.us', senderName: 'GIBA', messageType: 'DocumentMessage', content: { fileName: 'nota-4521.pdf', mimetype: 'application/pdf' }, messageTimestamp: 1761998400000 },
+            { messageid: 'H0I', chatid: 'H1@g.us', senderName: 'GIBA', messageType: 'ImageMessage', text: 'fatura 1474 pcs', fileURL: `http://127.0.0.1:${mock.address().port}/files/img1.jpg`, messageTimestamp: 1761998300000 },
+            { messageid: 'H0A', chatid: 'H1@g.us', senderName: 'GIBA', messageType: 'AudioMessage', messageTimestamp: 1761998200000 },
+          ], has_more: false, next_request: null, status: 'completed' }
           : { messages: [{ messageid: 'H2', chatid: 'H1@g.us', senderName: 'GIBA', text: 'segue a nota 4521', messageTimestamp: 1762000000000 }, { messageid: 'H3', chatid: 'H1@g.us', senderName: 'GIBA', text: 'pedido 4521 saindo', messageTimestamp: 1761999000000 }], has_more: true, next_request: { number: 'H1@g.us', messageid: 'H3', timestamp: 1761999000000, fromMe: false, requestId: 'x' }, status: 'completed' };
         historyStored.push(...page.messages);
         return json({ success: true, sync: true, ...page });
       }
+      if (req.url === '/message/download' && reqBody.id === 'H0I') return res.writeHead(500).end('{"error":"failed to download media: no url present"}');
+      if (req.url === '/message/download' && reqBody.id === 'H0A') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/aud1.mp3`, mimetype: 'audio/mpeg' });
       if (req.url === '/message/download' && reqBody.id === 'H1') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/nota1.pdf`, mimetype: 'application/pdf' });
       if (req.url === '/message/find' && reqBody.messageType === 'call') {
         return json({ messages: [{ messageid: 'CALL1', chatid: ANA, messageType: 'call', fromMe: true, callPeer: { jid: ANA, name: 'Ana' }, content: { duration: 300, isVideo: false }, messageTimestamp: Date.now() - 10 * 60 * 1000 }] });
@@ -528,10 +534,14 @@ test('repasse obrigatório e conhecimento vindo das variáveis', async () => {
 
 test('histórico antigo (history-sync) e leitura de PDF', async () => {
   const token = await oauthLogin();
-  const r = await rpc(token, 'tools/call', { name: 'fetch_history', arguments: { instance: 'denis paraguay', chat_id: 'H1@g.us', read_documents: true } });
+  const r = await rpc(token, 'tools/call', { name: 'fetch_history', arguments: { instance: 'denis paraguay', chat_id: 'H1@g.us' } });
   assert.ok(!r.isError, r.content[0].text);
   const d = JSON.parse(r.content[0].text);
-  assert.deepEqual(d.messages.map((m) => m.id), ['H1', 'H3', 'H2', 'H4']);
+  assert.deepEqual(d.messages.map((m) => m.id), ['H0A', 'H0I', 'H1', 'H3', 'H2', 'H4']);
+  assert.ok(d.messages[0].transcription, 'áudio transcrito');
+  assert.ok(d.messages[1].imageContent, 'imagem lida');
+  assert.deepEqual(d.mediaRead, { audios: 1, images: 1, pdfs: 1 });
+  assert.equal(d.mediaPending, undefined);
   assert.equal(d.complete, true);
   assert.equal(d.stoppedBecause, 'início da conversa');
   // 1º pedido ancorado na mais antiga guardada; 2º usa o next_request sem o requestId (evita 409)
@@ -539,7 +549,7 @@ test('histórico antigo (history-sync) e leitura de PDF', async () => {
   assert.equal(historyCalls[0].sync, true);
   assert.equal(historyCalls[1].messageid, 'H3');
   assert.equal(historyCalls[1].requestId, undefined);
-  assert.match(d.messages[0].documentContent, /Nota fiscal 4521/);
-  assert.equal(d.messages[0].fileName, 'nota-4521.pdf');
+  assert.match(d.messages[2].documentContent, /Nota fiscal 4521/);
+  assert.equal(d.messages[2].fileName, 'nota-4521.pdf');
   assert.ok(visionCalls.some((c) => c.messages[0].content.some((x) => x.type === 'file' && x.file.file_data.startsWith('data:application/pdf;base64,'))));
 });

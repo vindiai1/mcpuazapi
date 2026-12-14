@@ -1,5 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { isAudio } from './transcribe.js';
+import { isImage, isPdf } from './vision.js';
 
 const TZ = process.env.TIMEZONE || 'America/Sao_Paulo';
 
@@ -388,19 +390,23 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       description:
         'Pede ao celular conectado mensagens MAIS ANTIGAS de um grupo ou conversa (além das que a uazapi já guardou) e devolve tudo, ' +
         'das mais antigas para as mais recentes, em formato compacto. Só leitura: nada é enviado. Pode levar até ~2 minutos. ' +
-        'Se "complete" vier false, chame de novo para continuar voltando no tempo. Com read_documents, lê o conteúdo dos PDFs (notas/pedidos).',
+        'Se "complete" vier false, chame de novo para continuar voltando no tempo. ' +
+        'Lê tudo por padrão: áudios transcritos ("transcription"), imagens ("imageContent") e PDFs ("documentContent"), com cache; ' +
+        'o que ficar sem ler por limite aparece em "mediaPending" — chame de novo para ler o resto.',
       inputSchema: {
         chat_id: z.string().describe('Id do grupo (…@g.us) ou do contato'),
         instance: instanceParam,
         max_messages: z.number().int().min(50).max(5000).default(1000).describe('Quantas mensagens antigas pedir ao celular nesta chamada'),
         since: z.string().optional().describe('Parar ao chegar nesta data (AAAA-MM-DD); também filtra o resultado'),
-        read_documents: z.boolean().default(false).describe('Ler o conteúdo dos PDFs encontrados (com cache)'),
-        max_documents: z.number().int().min(1).max(60).default(20).describe('Máximo de PDFs a ler nesta chamada (os mais antigos sem cache primeiro)'),
+        transcribe_audio: z.boolean().default(true).describe('Transcrever os áudios (com cache)'),
+        read_images: z.boolean().default(true).describe('Ler o conteúdo das imagens (faturas, comprovantes; com cache)'),
+        read_documents: z.boolean().default(true).describe('Ler o conteúdo dos PDFs (com cache)'),
+        max_media: z.number().int().min(1).max(80).default(30).describe('Máximo de mídias NOVAS (sem cache) de cada tipo lidas nesta chamada; as já lidas vêm sempre'),
         types: z.array(z.string()).optional().describe('Só estes tipos no resultado (ex.: ["DocumentMessage","Conversation","ExtendedTextMessage"])'),
       },
       annotations: READ,
     },
-    wrap(async ({ chat_id, instance, max_messages, since, read_documents, max_documents, types }) => {
+    wrap(async ({ chat_id, instance, max_messages, since, transcribe_audio, read_images, read_documents, max_media, types }) => {
       const inst = await registry.get(instance);
       const chatid = toChatId(chat_id);
       const started = Date.now();
@@ -429,6 +435,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       let requested = 0;
       let pages = 0;
       let stop = null;
+      let slowRetries = 0;
       while (!stop) {
         if (requested >= max_messages) stop = 'limite desta chamada';
         else if (Date.now() > deadline) stop = 'tempo desta chamada';
@@ -447,9 +454,15 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         if (r?.status === 'blocked' || r?.success === false) stop = `o celular não entregou mais (${r?.error || r?.status})`;
         else if (r?.has_more === false) stop = 'início da conversa';
         else if (r?.history_access === 'unavailable') stop = 'o celular não dá acesso a mensagens mais antigas';
-        else if (!r?.next_request) stop = r?.status === 'timeout' || r?.status === 'pending' ? 'o celular demorou a responder (tente de novo)' : 'sem próxima página';
-        else if (!got.length && r?.status !== 'completed') stop = 'o celular demorou a responder (tente de novo)';
-        else body = r.next_request;
+        else if (!got.length && (r?.status === 'timeout' || r?.status === 'pending')) {
+          // celular lento: tenta de novo a mesma âncora algumas vezes antes de desistir
+          slowRetries++;
+          if (slowRetries > 3) stop = 'o celular demorou a responder (tente de novo mais tarde, com o celular online)';
+        } else if (!r?.next_request) stop = 'sem próxima página';
+        else {
+          slowRetries = 0;
+          body = r.next_request;
+        }
         const ol = oldest();
         if (!stop && sinceMs && ol && tsMs(ol.messageTimestamp) < sinceMs) stop = `chegou em ${since}`;
       }
@@ -457,9 +470,22 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       await readStored().catch(() => {});
       let raw = [...all.values()].sort((a, b) => tsMs(a.messageTimestamp) - tsMs(b.messageTimestamp));
       if (sinceMs) raw = raw.filter((m) => tsMs(m.messageTimestamp) >= sinceMs);
-      const docs = read_documents && vision ? await vision.readDocuments(inst, raw, max_documents, (m) => messageText(m) || '') : new Map();
+      const cap = (m) => messageText(m) || '';
+      const [transcripts, images, docs] = await Promise.all([
+        transcribe_audio && transcriber ? transcriber.transcribeAll(inst, raw, max_media, { spread: true }) : new Map(),
+        read_images && vision ? vision.describeAll(inst, raw, max_media, cap, { spread: true }) : new Map(),
+        read_documents && vision ? vision.readDocuments(inst, raw, max_media, cap, { spread: true }) : new Map(),
+      ]);
+      const pending = { audio: 0, image: 0, pdf: 0 };
+      for (const m of raw) {
+        const id = m.messageid || m.id;
+        if (transcribe_audio && isAudio(m) && !transcripts.has(id)) pending.audio++;
+        if (read_images && isImage(m) && !images.has(id)) pending.image++;
+        if (read_documents && isPdf(m) && !docs.has(id)) pending.pdf++;
+      }
       let messages = raw.map((m) => {
-        const f = formatMessage(m, undefined, undefined, docs.get(m.messageid || m.id));
+        const id = m.messageid || m.id;
+        const f = formatMessage(m, transcripts.get(id), images.get(id), docs.get(id));
         delete f.chat;
         delete f.senderId;
         delete f.status;
@@ -478,7 +504,10 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         stoppedBecause: stop,
         complete,
         tip: complete ? undefined : 'Chame fetch_history de novo para continuar voltando no tempo.',
-        documentsRead: docs.size || undefined,
+        mediaRead: { audios: transcripts.size, images: images.size, pdfs: docs.size },
+        mediaPending: pending.audio + pending.image + pending.pdf
+          ? { ...pending, note: 'mídias sem conteúdo: passaram do limite desta chamada (chame de novo) ou a uazapi não conseguiu baixar (ver monitor_status → lastError)' }
+          : undefined,
         messages,
       });
     }),
