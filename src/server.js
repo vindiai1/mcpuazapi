@@ -10,6 +10,7 @@ import { createMonitor } from './monitor.js';
 import { createTranscriber } from './transcribe.js';
 import { createVision } from './vision.js';
 import { createKnowledge, createAlerts } from './knowledge.js';
+import { createStyles } from './style.js';
 import { createRelay } from './relay.js';
 
 const config = loadConfig();
@@ -46,7 +47,15 @@ const relay = createRelay({
     return new Date(n < 1e12 ? n * 1000 : n).toLocaleTimeString('pt-BR', { timeZone: process.env.TIMEZONE || 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' });
   },
 });
-const monitor = createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay });
+const styles = createStyles({
+  dataDir: config.dataDir,
+  apiKey: config.openrouterApiKey,
+  baseUrl: config.openrouterBaseUrl,
+  resolveModel: suggest ? suggest.resolveModel : null,
+});
+const monitor = createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay, styles });
+// Aprende o jeito de escrever de cada número 1 min depois de subir (só onde ainda não há perfil recente).
+if (process.env.STYLE_AUTO_LEARN !== 'false' && suggest) setTimeout(() => styles.autoLearn(registry).catch(() => {}), 60_000).unref();
 
 const app = express();
 app.set('trust proxy', 1); // Railway fica atrás de um proxy HTTPS
@@ -74,7 +83,7 @@ app.use(oauthRouter);
 
 // Endpoint MCP (Streamable HTTP, modo sem sessão: um servidor por requisição).
 app.post('/mcp', requireBearer, express.json({ limit: '1mb' }), async (req, res) => {
-  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor, transcriber, vision, knowledge, alerts });
+  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
     transport.close();

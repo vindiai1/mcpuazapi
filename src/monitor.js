@@ -89,7 +89,7 @@ function msgLabel(m, { transcription, imageDescription, noisePatterns = [] } = {
   return `[${type || 'mensagem'}]`;
 }
 
-export function createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay }) {
+export function createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay, styles }) {
   const noisePatterns = config.noisePatterns || [];
   const rules = parseRules(config.monitorRules);
   const debounceMs = config.debounceSeconds * 1000;
@@ -328,6 +328,7 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
         transcript: lines.join('\n'),
         related,
         knowledge: kb.text,
+        style: styles ? styles.profileFor(inst.name) : '',
       });
       if (out.paymentAlert) raiseAlert(inst, chatId, name, last, msgText(last), 'IA', null, out.paymentAlertReason);
       const openAlerts = alerts ? alerts.openForChat(inst.name, chatId) : [];

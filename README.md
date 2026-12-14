@@ -28,6 +28,17 @@ O admin token é usado apenas para `GET /instance/all` e nunca sai do servidor.
 | `send_message` | Envia texto para grupo/contato, podendo citar uma mensagem e mencionar pessoas |
 | `react_to_message` | Reage com emoji |
 | `mark_as_read` | Marca mensagens como lidas |
+| `edit_message` | Edita uma mensagem enviada por este número (só com o ok do usuário) |
+| `delete_message` | Apaga para todos uma mensagem enviada por este número (só com o ok do usuário) |
+| `send_media` | Envia imagem, vídeo, áudio, áudio de voz, documento ou figurinha a partir de um link |
+| `send_location` / `send_contact` | Envia localização ou cartão de contato |
+| `update_chat` | Marca a conversa como lida, fixa, arquiva ou silencia (não envia nada) |
+| `chat_details` | Detalhes de um contato ou grupo (nome salvo, etiquetas, não lidas) |
+| `check_numbers` | Verifica se números têm WhatsApp |
+| `list_labels` | Etiquetas do WhatsApp Business |
+| `get_style` / `learn_style` / `save_style` | Jeito de escrever de Denis em cada número, usado nas sugestões |
+
+`send_message` também aceita `typing_seconds` para mostrar "digitando..." antes de enviar.
 
 Com `ALLOW_SEND=false` as três últimas ficam desativadas (somente leitura).
 
@@ -142,6 +153,10 @@ trocada por um pedido de confirmação por ligação. Alertas em `DATA_DIR/alert
 Listas automáticas de estoque/preço ("CONFERÊNCIA GERAL DE ESTOQUE", "LISTA DISPONÍVEL", tabelas
 com muitas linhas de preço) não geram sugestão e aparecem omitidas no contexto da IA. Frases extras:
 `NOISE_PATTERNS` (separadas por `|`).
+
+## Jeito de escrever por número
+
+Um minuto depois de subir, o servidor lê as mensagens que Denis digitou em cada número (não as enviadas pela API), mascara números, links e e-mails, e pede à IA um perfil só da forma de escrever: tamanho, saudação, gírias, emojis, idioma e formatação. O perfil fica em `DATA_DIR/styles.json`, é refeito a cada 14 dias e entra no prompt das respostas sugeridas daquele número. `save_style` grava um perfil manual, que não é sobrescrito. Desligue com `STYLE_AUTO_LEARN=false`.
 
 ## Base de conhecimento
 

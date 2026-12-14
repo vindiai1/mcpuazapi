@@ -141,9 +141,9 @@ const instanceParam = z
   .optional()
   .describe('Nome da instância/número do WhatsApp (ex.: "denis vindi"). Veja whatsapp_status.');
 
-export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts }) {
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles }) {
   const server = new McpServer(
-    { name: 'whatsapp-uazapi', version: '1.1.0' },
+    { name: 'whatsapp-uazapi', version: '1.2.0' },
     {
       instructions:
         'Acesso ao WhatsApp via uazapi, com uma ou mais instâncias (números). whatsapp_status lista as instâncias. ' +
@@ -764,7 +764,263 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
     }
   }
 
+  if (styles) {
+    server.registerTool(
+      'get_style',
+      {
+        title: 'Jeito de escrever por número',
+        description:
+          'Mostra o perfil de escrita de Denis em cada número (como ele cumprimenta, tamanho das mensagens, gírias, emojis, formatação). ' +
+          'As respostas sugeridas seguem esse perfil.',
+        inputSchema: { instance: instanceParam },
+        annotations: { ...READ, openWorldHint: false },
+      },
+      wrap(async ({ instance }) => {
+        if (instance) return styles.get(instance) ? { instance, ...styles.get(instance) } : { instance, profile: null, hint: 'Sem perfil ainda; use learn_style.' };
+        return { styles: styles.list() };
+      }),
+    );
+
+    server.registerTool(
+      'learn_style',
+      {
+        title: 'Aprender o jeito de escrever de um número',
+        description:
+          'Lê as mensagens recentes que Denis digitou neste número (não as enviadas pela API) e cria um perfil só da forma de escrever, ' +
+          'sem nomes, valores ou assunto. Substitui o perfil aprendido anterior. Não envia nada. Leva até 1 a 2 minutos.',
+        inputSchema: { instance: z.string().describe('Nome da instância (veja whatsapp_status)') },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      wrap(async ({ instance }) => styles.learn(await registry.get(instance))),
+    );
+
+    server.registerTool(
+      'save_style',
+      {
+        title: 'Ajustar o jeito de escrever de um número',
+        description:
+          'Grava à mão o perfil de escrita de um número (uma regra por linha começando com "- "). Use quando Denis corrigir o tom, ' +
+          'ex.: "no número do Paraguai escrevo em espanhol e sem emoji". Perfil manual não é sobrescrito pelo aprendizado automático.',
+        inputSchema: {
+          instance: z.string(),
+          profile: z.string().min(5).max(4000),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      wrap(async ({ instance, profile }) => styles.set((await registry.get(instance)).name, profile)),
+    );
+  }
+
+  server.registerTool(
+    'chat_details',
+    {
+      title: 'Detalhes de um contato ou grupo',
+      description:
+        'Mostra os detalhes de uma conversa: nome salvo, nome do perfil, se é empresa, etiquetas, se está fixada, arquivada ou silenciada, e mensagens não lidas.',
+      inputSchema: {
+        chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
+        instance: instanceParam,
+      },
+      annotations: READ,
+    },
+    wrap(async ({ chat_id, instance }) => {
+      const inst = await registry.get(instance);
+      const d = await inst.client.chatDetails(toChatId(chat_id));
+      const pick = (...keys) => keys.map((k) => d?.[k]).find((v) => v !== undefined && v !== null && v !== '');
+      return clean({
+        instance: inst.name,
+        id: pick('wa_chatid', 'id'),
+        name: pick('wa_contactName', 'name', 'wa_name'),
+        profileName: pick('wa_name', 'name'),
+        isGroup: pick('wa_isGroup'),
+        isBusiness: pick('wa_isBusiness'),
+        labels: pick('wa_label', 'labels'),
+        unread: pick('wa_unreadCount'),
+        pinned: pick('wa_isPinned'),
+        archived: pick('wa_archived'),
+        mutedUntil: pick('wa_muteEndTime'),
+        lastMessage: fmtTime(pick('wa_lastMsgTimestamp')),
+        raw: Object.keys(d || {}).length && !pick('wa_chatid', 'id') ? d : undefined,
+      });
+    }),
+  );
+
+  server.registerTool(
+    'check_numbers',
+    {
+      title: 'Verificar números no WhatsApp',
+      description: 'Verifica se um ou mais números de telefone têm WhatsApp e devolve o id (JID) de cada um. Não envia nada.',
+      inputSchema: {
+        numbers: z.array(z.string()).min(1).max(50).describe('Números com DDI, ex.: 5511999999999'),
+        instance: instanceParam,
+      },
+      annotations: READ,
+    },
+    wrap(async ({ numbers, instance }) => {
+      const inst = await registry.get(instance);
+      const r = await inst.client.checkNumbers(numbers.map((n) => String(n).replace(/\D/g, '')));
+      const list = Array.isArray(r) ? r : r?.numbers || r?.results || r;
+      return { instance: inst.name, results: list };
+    }),
+  );
+
+  server.registerTool(
+    'list_labels',
+    {
+      title: 'Etiquetas do WhatsApp Business',
+      description: 'Lista as etiquetas (labels) do número, quando for WhatsApp Business.',
+      inputSchema: { instance: instanceParam },
+      annotations: READ,
+    },
+    wrap(async ({ instance }) => {
+      const results = await across(instance, (c) => c.labels());
+      return { instances: results.map(({ inst, data, error }) => clean({ instance: inst.name, labels: data, error })) };
+    }),
+  );
+
   if (allowSend) {
+    const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+    const sent = (inst, r) =>
+      clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status });
+
+    server.registerTool(
+      'edit_message',
+      {
+        title: 'Editar mensagem enviada',
+        description:
+          'Edita o texto de uma mensagem que este número enviou (o WhatsApp só permite editar por cerca de 15 minutos). ' +
+          'Mostre o texto novo ao usuário e só edite depois do ok dele.',
+        inputSchema: {
+          message_id: z.string().describe('Id da mensagem enviada por este número (from: "eu")'),
+          text: z.string().min(1).max(4096).describe('Texto novo completo'),
+          instance: instanceParam,
+        },
+        annotations: { ...WRITE, idempotentHint: true },
+      },
+      wrap(async ({ message_id, text, instance }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.editMessage({ id: message_id, text });
+        return clean({ edited: true, instance: inst.name, message_id, status: r?.status });
+      }),
+    );
+
+    server.registerTool(
+      'delete_message',
+      {
+        title: 'Apagar mensagem para todos',
+        description:
+          'Apaga para todos uma mensagem que este número enviou. Não dá para desfazer: diga ao usuário qual mensagem será apagada e só apague depois do ok dele.',
+        inputSchema: {
+          message_id: z.string().describe('Id da mensagem enviada por este número'),
+          instance: instanceParam,
+        },
+        annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
+      },
+      wrap(async ({ message_id, instance }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.deleteMessage({ id: message_id });
+        return clean({ deleted: true, instance: inst.name, message_id, status: r?.status });
+      }),
+    );
+
+    server.registerTool(
+      'send_media',
+      {
+        title: 'Enviar imagem, vídeo, áudio ou documento',
+        description:
+          'Envia um arquivo a partir de um link público (https). Tipos: image, video, audio, ptt (áudio de voz), document, sticker. ' +
+          'Mostre ao usuário o destino, o arquivo e a legenda e só envie depois do ok dele.',
+        inputSchema: {
+          chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
+          type: z.enum(['image', 'video', 'audio', 'ptt', 'document', 'sticker']),
+          file_url: z.string().url().describe('Link público do arquivo'),
+          caption: z.string().max(1024).optional().describe('Legenda (aceita *negrito*, _itálico_)'),
+          file_name: z.string().max(200).optional().describe('Nome do arquivo, para documentos (ex.: relatorio.pdf)'),
+          reply_to_message_id: z.string().optional().describe('Id da mensagem a ser respondida/citada'),
+          instance: instanceParam,
+        },
+        annotations: WRITE,
+      },
+      wrap(async ({ chat_id, type, file_url, caption, file_name, reply_to_message_id, instance }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.sendMedia(
+          clean({ number: toChatId(chat_id), type, file: file_url, text: caption, caption, docName: file_name, replyid: reply_to_message_id }),
+        );
+        return sent(inst, r);
+      }),
+    );
+
+    server.registerTool(
+      'send_location',
+      {
+        title: 'Enviar localização',
+        description: 'Envia uma localização (pino no mapa). Confirme o destino e o endereço com o usuário antes de enviar.',
+        inputSchema: {
+          chat_id: z.string(),
+          latitude: z.number().min(-90).max(90),
+          longitude: z.number().min(-180).max(180),
+          name: z.string().max(200).optional().describe('Nome do local'),
+          address: z.string().max(300).optional(),
+          instance: instanceParam,
+        },
+        annotations: WRITE,
+      },
+      wrap(async ({ chat_id, latitude, longitude, name, address, instance }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.sendLocation(clean({ number: toChatId(chat_id), latitude, longitude, name, address }));
+        return sent(inst, r);
+      }),
+    );
+
+    server.registerTool(
+      'send_contact',
+      {
+        title: 'Enviar cartão de contato',
+        description: 'Envia um cartão de contato (vCard). Confirme com o usuário qual contato e para quem antes de enviar.',
+        inputSchema: {
+          chat_id: z.string(),
+          full_name: z.string().min(1).max(200),
+          phone: z.string().describe('Telefone do contato com DDI'),
+          instance: instanceParam,
+        },
+        annotations: WRITE,
+      },
+      wrap(async ({ chat_id, full_name, phone, instance }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.sendContact({ number: toChatId(chat_id), fullName: full_name, phoneNumber: String(phone).replace(/\D/g, '') });
+        return sent(inst, r);
+      }),
+    );
+
+    server.registerTool(
+      'update_chat',
+      {
+        title: 'Organizar conversa',
+        description:
+          'Organiza uma conversa no próprio WhatsApp: marcar como lida, fixar, arquivar ou silenciar. Não envia nada para ninguém. Informe só o que quer mudar.',
+        inputSchema: {
+          chat_id: z.string(),
+          read: z.boolean().optional().describe('true = marcar a conversa toda como lida'),
+          pin: z.boolean().optional(),
+          archive: z.boolean().optional(),
+          mute: z.enum(['off', '8h', '1week', 'always']).optional(),
+          instance: instanceParam,
+        },
+        annotations: { ...WRITE, openWorldHint: false, idempotentHint: true },
+      },
+      wrap(async ({ chat_id, read, pin, archive, mute, instance }) => {
+        const inst = await registry.get(instance);
+        const number = toChatId(chat_id);
+        const done = {};
+        if (read !== undefined) done.read = (await inst.client.readChat(number, read), read);
+        if (pin !== undefined) done.pin = (await inst.client.pinChat(number, pin), pin);
+        if (archive !== undefined) done.archive = (await inst.client.archiveChat(number, archive), archive);
+        if (mute !== undefined) done.mute = (await inst.client.muteChat(number, { off: 0, '8h': 8, '1week': 168, always: -1 }[mute]), mute);
+        if (!Object.keys(done).length) throw new Error('Nada para mudar: informe read, pin, archive ou mute.');
+        return { instance: inst.name, chat: number, ...done };
+      }),
+    );
+
     server.registerTool(
       'send_message',
       {
@@ -778,13 +1034,21 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           instance: instanceParam,
           reply_to_message_id: z.string().optional().describe('Id da mensagem a ser respondida/citada'),
           mentions: z.string().optional().describe('Números para mencionar, separados por vírgula, ou "all" para todos do grupo'),
+          typing_seconds: z.number().int().min(0).max(20).optional().describe('Mostra "digitando..." por alguns segundos antes de enviar'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
-      wrap(async ({ chat_id, text, instance, reply_to_message_id, mentions }) => {
+      wrap(async ({ chat_id, text, instance, reply_to_message_id, mentions, typing_seconds }) => {
         const inst = await registry.get(instance);
         const r = await inst.client.sendText(
-          clean({ number: toChatId(chat_id), text, replyid: reply_to_message_id, mentions, linkPreview: true }),
+          clean({
+            number: toChatId(chat_id),
+            text,
+            replyid: reply_to_message_id,
+            mentions,
+            linkPreview: true,
+            delay: typing_seconds ? typing_seconds * 1000 : undefined,
+          }),
         );
         return clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status });
       }),

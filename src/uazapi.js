@@ -73,6 +73,24 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
 
     markRead: (ids) => request('POST', '/message/markread', { body: { id: ids } }),
 
+    // Edição e exclusão (para todos) de mensagens enviadas por este número.
+    editMessage: ({ id, text }) => request('POST', '/message/edit', { body: { id, text } }),
+    deleteMessage: ({ id }) => request('POST', '/message/delete', { body: { id } }),
+
+    // Mídia por URL pública (ou base64): type = image | video | audio | ptt | document | sticker.
+    sendMedia: (payload) => request('POST', '/send/media', { body: payload, timeoutMs: 90_000 }),
+    sendLocation: (payload) => request('POST', '/send/location', { body: payload }),
+    sendContact: (payload) => request('POST', '/send/contact', { body: payload }),
+
+    // Conversas.
+    chatDetails: (number) => request('POST', '/chat/details', { body: { number, preview: false } }),
+    checkNumbers: (numbers) => request('POST', '/chat/check', { body: { numbers } }),
+    readChat: (number, read = true) => request('POST', '/chat/read', { body: { number, read } }),
+    pinChat: (number, pin) => request('POST', '/chat/pin', { body: { number, pin } }),
+    archiveChat: (number, archive) => request('POST', '/chat/archive', { body: { number, archive } }),
+    muteChat: (number, hours) => request('POST', '/chat/mute', { body: { number, muteEndTime: hours } }),
+    labels: () => request('GET', '/labels'),
+
     getWebhooks: () => request('GET', '/webhook'),
     addWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'add', ...cfg } }),
     updateWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'update', ...cfg } }),

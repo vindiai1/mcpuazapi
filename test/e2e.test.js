@@ -21,6 +21,7 @@ const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpuazapi-test-'));
 const GROUP_NAMES = { '120363000000000001@g.us': 'Vindi - Cliente X', '120363000000000003@g.us': 'Família' };
 const webhooks = { 'denis vindi': [{ id: 'w0', url: 'https://outro-sistema.example/hook', enabled: true, events: ['messages'] }], 'denis paraguay': [] };
 const aiCalls = [];
+const styleCalls = [];
 const sttCalls = [];
 const visionCalls = [];
 const historyCalls = [];
@@ -63,6 +64,10 @@ before(async () => {
           if (parsed.messages[0].content.some((c) => c.type === 'file')) return json({ choices: [{ message: { content: 'Nota fiscal 4521, emitida em 01/11/2026 por GIBA para Crown Mobile; 50 iPhones; total US$ 30.000' } }] });
           return json({ choices: [{ message: { content: 'DADOS DE PAGAMENTO: comprovante de PIX de R$ 1.500,00 para a chave 7d2c9a10-1234-4abc-9def-0123456789ab' } }] });
         }
+        if (/COMO uma pessoa escreve/.test(parsed.messages[0].content)) {
+          styleCalls.push(parsed);
+          return json({ choices: [{ message: { content: '- Escreve curto, sem saudação\n- Quase nunca usa emoji\n- Usa "blz" e "show"' } }] });
+        }
         aiCalls.push({ auth: req.headers.authorization, ...parsed });
         const reply = nextAiReply.shift() || { needs_reply: true, reply: 'Olá! Já verifico isso para você.', reason: 'pergunta direta', summary: 'cliente pediu status' };
         return json({ id: 'gen-1', model: 'deepseek/deepseek-v4.1', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '```json\n' + JSON.stringify(reply) + '\n```' } }] });
@@ -92,6 +97,11 @@ before(async () => {
       const reqBody = body ? JSON.parse(body) : {};
       if (req.url === '/group/info' && reqBody.groupjid !== '120363000000000001@g.us') return json({ JID: reqBody.groupjid, Name: GROUP_NAMES[reqBody.groupjid] || 'Outro', Participants: [] });
       if (req.url === '/group/info') return json({ JID: '120363000000000001@g.us', Name: GROUP_NAMES['120363000000000001@g.us'], Participants: [{ JID: '1@lid', PhoneNumber: '5511999999999@s.whatsapp.net', DisplayName: 'Ana', IsAdmin: true }, { JID: '2@lid', DisplayName: 'Beto' }] });
+      if (req.url === '/message/find' && reqBody.chatid === 'STYLE@g.us') return json({ messages: [
+        ...Array.from({ length: 20 }, (_, i) => ({ messageid: `S${i}`, fromMe: true, text: i === 0 ? 'me liga no +55 11 98888-7777 blz' : `show, manda ${i}`, messageTimestamp: 1765000000000 + i })),
+        { messageid: 'SAPI', fromMe: true, wasSentByApi: true, text: 'Fico à disposição!', messageTimestamp: 1765000000100 },
+        { messageid: 'SOUT', fromMe: false, text: 'mensagem de outra pessoa', messageTimestamp: 1765000000200 },
+      ] });
       if (req.url === '/message/find' && reqBody.chatid === 'H1@g.us') {
         const stored = historyStored.slice().sort((a, b) => b.messageTimestamp - a.messageTimestamp);
         return json({ messages: stored.slice(reqBody.offset, reqBody.offset + reqBody.limit), pagination: { hasMore: reqBody.offset + reqBody.limit < stored.length, nextOffset: reqBody.offset + reqBody.limit } });
@@ -130,6 +140,12 @@ before(async () => {
       ], pagination: { hasMore: false } });
       if (req.url === '/message/download' && reqBody.id === 'IMG1') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/img1.jpg`, mimetype: 'image/jpeg' });
       if (req.url === '/message/download') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/aud1.mp3`, mimetype: 'audio/mpeg', _req: reqBody });
+      if (req.url === '/chat/find') return json({ chats: [{ wa_chatid: 'STYLE@g.us', wa_name: 'Equipe' }, { wa_chatid: 'status@broadcast' }], pagination: { hasMore: false } });
+      if (['/message/edit', '/message/delete', '/chat/read', '/chat/pin', '/chat/archive', '/chat/mute'].includes(req.url)) return json({ status: 'ok' });
+      if (['/send/media', '/send/location', '/send/contact'].includes(req.url)) return json({ messageid: 'NEW2', chatid: reqBody.number, status: 'Pending' });
+      if (req.url === '/chat/details') return json({ wa_chatid: reqBody.number, wa_contactName: 'Ana', wa_isBusiness: true, wa_unreadCount: 2, wa_isPinned: false });
+      if (req.url === '/chat/check') return json(reqBody.numbers.map((n) => ({ query: n, isInWhatsapp: true, jid: `${n}@s.whatsapp.net` })));
+      if (req.url === '/labels') return json([{ id: '1', name: 'Cliente' }]);
       if (req.url === '/send/text') return json({ messageid: 'NEW1', chatid: body && JSON.parse(body).number, status: 'Pending' });
       res.writeHead(404).end('{"error":"not found"}');
     });
@@ -152,6 +168,7 @@ before(async () => {
       RELAY_SENDERS: 'crown mobile',
       KNOWLEDGE_TESTE_ENV: 'Crown Mobile | * | denis paraguay\n\nTransferência PY → SP: Logística > Nova transferência.',
       DATA_DIR,
+      STYLE_AUTO_LEARN: 'false',
       OPENROUTER_API_KEY: 'chave-falsa-de-teste',
       OPENROUTER_BASE_URL: `http://127.0.0.1:${mock.address().port}/openrouter`,
     },
@@ -238,8 +255,9 @@ test('fluxo completo', async () => {
 
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['approve_reply', 'delete_knowledge', 'discard_reply', 'dismiss_alert',
-      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_pending_replies', 'mark_as_read', 'monitor_status', 'react_to_message', 'read_messages', 'save_knowledge', 'send_message', 'whatsapp_status']);
+  assert.deepEqual(names, ['approve_reply', 'chat_details', 'check_numbers', 'delete_knowledge', 'delete_message', 'discard_reply', 'dismiss_alert', 'edit_message',
+      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'monitor_status', 'react_to_message', 'read_messages', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_message', 'update_chat', 'whatsapp_status']);
+  globalThis.__token = token;
 
   const call = async (name, args) => {
     const r = await rpc(token, 'tools/call', { name, arguments: args });
@@ -552,4 +570,70 @@ test('histórico antigo (history-sync) e leitura de PDF', async () => {
   assert.match(d.messages[2].documentContent, /Nota fiscal 4521/);
   assert.equal(d.messages[2].fileName, 'nota-4521.pdf');
   assert.ok(visionCalls.some((c) => c.messages[0].content.some((x) => x.type === 'file' && x.file.file_data.startsWith('data:application/pdf;base64,'))));
+});
+
+test('novas funções: editar, apagar, mídia, conversas e estilo por número', async () => {
+  const token = globalThis.__token;
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    assert.ok(!r.isError, r.content?.[0]?.text);
+    return JSON.parse(r.content[0].text);
+  };
+  const last = (url) => calls.filter((c) => c.url === url).at(-1);
+
+  await call('edit_message', { message_id: 'NEW1', text: 'oi, corrigido', instance: 'vindi' });
+  assert.deepEqual(last('/message/edit').body, { id: 'NEW1', text: 'oi, corrigido' });
+  await call('delete_message', { message_id: 'NEW1', instance: 'vindi' });
+  assert.deepEqual(last('/message/delete').body, { id: 'NEW1' });
+
+  const media = await call('send_media', { chat_id: '5511999999999', type: 'document', file_url: 'https://example.com/r.pdf', caption: '*Relatório*', file_name: 'r.pdf', instance: 'vindi' });
+  assert.equal(media.id, 'NEW2');
+  assert.deepEqual(
+    { n: last('/send/media').body.number, t: last('/send/media').body.type, f: last('/send/media').body.file, d: last('/send/media').body.docName },
+    { n: '5511999999999@s.whatsapp.net', t: 'document', f: 'https://example.com/r.pdf', d: 'r.pdf' },
+  );
+  await call('send_location', { chat_id: '5511999999999', latitude: -23.5, longitude: -46.6, name: 'Escritório', instance: 'vindi' });
+  assert.equal(last('/send/location').body.latitude, -23.5);
+  await call('send_contact', { chat_id: '5511999999999', full_name: 'Beto', phone: '+55 11 97777-6666', instance: 'vindi' });
+  assert.deepEqual(last('/send/contact').body, { number: '5511999999999@s.whatsapp.net', fullName: 'Beto', phoneNumber: '5511977776666' });
+
+  await call('send_message', { chat_id: '5511999999999', text: 'já vejo', typing_seconds: 3, instance: 'vindi' });
+  assert.equal(last('/send/text').body.delay, 3000);
+
+  const det = await call('chat_details', { chat_id: '5511999999999', instance: 'vindi' });
+  assert.equal(det.name, 'Ana');
+  assert.equal(det.unread, 2);
+  const chk = await call('check_numbers', { numbers: ['+55 11 99999-9999'], instance: 'vindi' });
+  assert.equal(chk.results[0].query, '5511999999999');
+  const labels = await call('list_labels', { instance: 'vindi' });
+  assert.equal(labels.instances[0].labels[0].name, 'Cliente');
+
+  const upd = await call('update_chat', { chat_id: '5511999999999', read: true, pin: true, mute: '8h', instance: 'vindi' });
+  assert.deepEqual({ r: upd.read, p: upd.pin, m: upd.mute }, { r: true, p: true, m: '8h' });
+  assert.equal(last('/chat/mute').body.muteEndTime, 8);
+  assert.equal(last('/chat/read').body.number, '5511999999999@s.whatsapp.net');
+
+  // estilo: aprende só com o que Denis digitou (sem envios da API) e mascara números
+  const learned = await call('learn_style', { instance: 'paraguay' });
+  assert.equal(learned.instance, 'denis paraguay');
+  assert.equal(learned.samples, 20);
+  assert.match(learned.profile, /Quase nunca usa emoji/);
+  const sentToAi = styleCalls.at(-1).messages[1].content;
+  assert.ok(!sentToAi.includes('Fico à disposição'), 'não aprende com mensagens enviadas pela API');
+  assert.ok(!sentToAi.includes('mensagem de outra pessoa'), 'só mensagens de Denis');
+  assert.ok(!sentToAi.includes('98888'), 'números de telefone são mascarados');
+  assert.ok(fs.readFileSync(path.join(DATA_DIR, 'styles.json'), 'utf8').includes('blz'));
+
+  const manual = await call('save_style', { instance: 'vindi', profile: '- Escreve em português, direto\n- Usa listas para passar números' });
+  assert.equal(manual.source, 'manual');
+  const all = await call('get_style', {});
+  assert.deepEqual(all.styles.map((x) => x.instance).sort(), ['denis paraguay', 'denis vindi']);
+
+  // a sugestão do monitoramento leva o estilo daquele número
+  const before = aiCalls.length;
+  await hook(WEBHOOK_SECRET, event('denis paraguay', '595981777777@s.whatsapp.net', { text: 'cuanto sale?' }));
+  for (let i = 0; i < 40 && aiCalls.length === before; i++) await sleep(100);
+  const sys = aiCalls.at(-1).messages[0].content;
+  assert.match(sys, /<estilo_de_denis>[\s\S]*Quase nunca usa emoji/);
+  assert.match(sys, /fico à disposição/);
 });

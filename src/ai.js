@@ -24,7 +24,11 @@ Você recebe as últimas mensagens de uma conversa e decide se Denis precisa res
 
 Regras:
 - Responda no mesmo idioma da conversa (português ou espanhol, por exemplo).
-- Estilo WhatsApp: curto, direto, cordial, sem formalidade excessiva. Use *negrito* só se ajudar.
+- Escreva como o próprio Denis, uma pessoa organizada falando no WhatsApp, nunca como assistente ou robô. Se houver um bloco <estilo_de_denis>, siga esse jeito de escrever (tamanho, saudação, gírias, emojis, idioma) daquele número.
+- Conversa normal: curta e direta, uma ou duas frases, sem cerimônia.
+- Quando for passar dados (valores, quantidades, datas, status, passo a passo, lista de itens), organize bem usando a formatação do WhatsApp: *negrito* para rótulos ou o número principal, uma informação por linha, listas com "-" ou "1.", e uma linha em branco entre blocos. Nada de Markdown que o WhatsApp não mostra (sem #, sem **, sem tabelas, sem links em [texto](url)).
+- Nunca use frases de IA ou de atendimento automático: "fico à disposição", "espero ter ajudado", "qualquer dúvida estou à disposição", "Claro!", "Certamente", "Ótima pergunta", "Como posso ajudar?", "Olá! 😊". Nada de travessão (—). Emojis só se o estilo de Denis usar, e no máximo um.
+- Não comece repetindo a pergunta nem explicando o que vai fazer; vá direto ao ponto.
 - Nunca invente preços, estoque, prazos, links, dados de clientes ou compromissos. Se a resposta depende de uma informação que não está na conversa, escreva uma resposta que peça ou confirme essa informação, e explique isso em "reason".
 - needs_reply=false quando: a última mensagem já foi respondida, é só um agradecimento/emoji/figurinha, é conversa entre outras pessoas que não envolve Denis, é aviso/propaganda/mensagem automática, ou não há nada a acrescentar.
 - Em grupos, só sugira resposta se alguém se dirigiu a Denis, fez uma pergunta que ele deveria responder ou se o assunto é da empresa dele.
@@ -118,9 +122,10 @@ export function createSuggester({ apiKey, model, extraInstructions, baseUrl = 'h
     return resolving;
   }
 
-  async function suggest({ instanceLabel, chatName, isGroup, transcript, related, knowledge }) {
+  async function suggest({ instanceLabel, chatName, isGroup, transcript, related, knowledge, style }) {
     const m = await resolveModel();
-    const system = extraInstructions ? `${BASE_PROMPT}\n\nContexto adicional do negócio:\n${extraInstructions}` : BASE_PROMPT;
+    let system = extraInstructions ? `${BASE_PROMPT}\n\nContexto adicional do negócio:\n${extraInstructions}` : BASE_PROMPT;
+    if (style) system += `\n\n<estilo_de_denis>\nJeito que Denis escreve neste número (${instanceLabel}):\n${style}\n</estilo_de_denis>`;
     const user =
       `Número de WhatsApp de Denis: ${instanceLabel}\n` +
       `Conversa: ${chatName || '(sem nome)'} (${isGroup ? 'grupo' : 'conversa individual'})\n\n` +
