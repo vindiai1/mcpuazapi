@@ -7,10 +7,34 @@
 // lista os modelos com entrada de áudio disponíveis, para a usuária decidir.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 const MAX_CACHE = 5000;
-const MAX_BYTES = 20 * 1024 * 1024;
 const FAIL_RETRY_MS = 30 * 60 * 1000;
+
+// Formatos que o Whisper aceita, pela extensão do arquivo.
+const AUDIO_TYPES = {
+  mp3: 'audio/mpeg', mpga: 'audio/mpeg', mpeg: 'audio/mpeg', m4a: 'audio/mp4', mp4: 'audio/mp4', aac: 'audio/aac',
+  wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', webm: 'audio/webm', flac: 'audio/flac',
+};
+export const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
+
+// Descobre extensão e tipo de um arquivo de áudio (pelo nome, pelo tipo informado ou pelos bytes).
+export function audioFormat(filename, mime, bytes) {
+  let ext = String(filename || '').toLowerCase().match(/\.([a-z0-9]{2,5})$/)?.[1];
+  if (!AUDIO_TYPES[ext]) ext = Object.keys(AUDIO_TYPES).find((k) => AUDIO_TYPES[k] === String(mime || '').split(';')[0].trim().toLowerCase());
+  if (!ext && bytes?.length > 12) {
+    const head = Buffer.from(bytes.slice(0, 12));
+    if (head.slice(4, 8).toString('latin1') === 'ftyp') ext = 'm4a';
+    else if (head.slice(0, 4).toString('latin1') === 'OggS') ext = 'ogg';
+    else if (head.slice(0, 4).toString('latin1') === 'RIFF') ext = 'wav';
+    else if (head.slice(0, 4).toString('latin1') === 'fLaC') ext = 'flac';
+    else if (head[0] === 0x1a && head[1] === 0x45) ext = 'webm';
+    else if (head.slice(0, 3).toString('latin1') === 'ID3' || (head[0] === 0xff && (head[1] & 0xe0) === 0xe0)) ext = 'mp3';
+  }
+  ext = ext || 'mp3';
+  return { ext, mime: AUDIO_TYPES[ext] || 'audio/mpeg', name: `audio.${ext}` };
+}
 
 export const isAudio = (m) => /audio|ptt/i.test(String(m?.messageType || m?.mediaType || ''));
 
@@ -140,10 +164,10 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
     });
   }
 
-  async function viaTranscriptions(modelId, bytes) {
+  async function viaTranscriptions(modelId, bytes, fmt) {
     const form = new FormData();
     form.append('model', modelId);
-    form.append('file', new Blob([bytes], { type: 'audio/mpeg' }), 'audio.mp3');
+    form.append('file', new Blob([bytes], { type: fmt.mime }), fmt.name);
     const res = await fetch(`${base}/audio/transcriptions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'X-Title': 'mcp-uazapi' },
@@ -156,7 +180,7 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
     return { text: String(body?.text ?? '').trim() };
   }
 
-  async function viaChat(modelId, bytes) {
+  async function viaChat(modelId, bytes, fmt) {
     const res = await fetch(`${base}/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'X-Title': 'mcp-uazapi' },
@@ -167,7 +191,7 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
             role: 'user',
             content: [
               { type: 'text', text: 'Transcreva este áudio literalmente, no idioma original. Responda só com a transcrição.' },
-              { type: 'input_audio', input_audio: { data: Buffer.from(bytes).toString('base64'), format: 'mp3' } },
+              { type: 'input_audio', input_audio: { data: Buffer.from(bytes).toString('base64'), format: fmt.ext } },
             ],
           },
         ],
@@ -194,18 +218,22 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
     const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
     if (!res.ok) throw new Error(`download do áudio falhou (HTTP ${res.status})`);
     const bytes = new Uint8Array(await res.arrayBuffer());
-    if (bytes.length > MAX_BYTES) throw new Error('áudio grande demais para transcrever');
+    return sendAudio(m, bytes, audioFormat('audio.mp3'));
+  }
 
+  // Manda os bytes de um áudio para o OpenRouter e devolve o texto.
+  async function sendAudio(m, bytes, fmt) {
+    if (bytes.length > MAX_AUDIO_BYTES) throw new Error('áudio grande demais para transcrever (máximo 20 MB)');
     let out;
     if (method !== 'chat') {
-      out = await viaTranscriptions(m.id, bytes);
+      out = await viaTranscriptions(m.id, bytes, fmt);
       if (!out.unsupported && !out.error && method !== 'transcriptions') {
         method = 'transcriptions';
         console.log('[transcrição] usando o endpoint /audio/transcriptions do OpenRouter');
       }
     }
     if (method === 'chat' || out?.unsupported || (out?.error && [400, 404, 405].includes(out.status) && method !== 'transcriptions')) {
-      out = await viaChat(m.id, bytes);
+      out = await viaChat(m.id, bytes, fmt);
       if (!out.error && method !== 'chat') {
         method = 'chat';
         console.log('[transcrição] usando /chat/completions (input_audio) do OpenRouter');
@@ -259,9 +287,41 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
     return map;
   }
 
+  // Transcreve um arquivo de áudio qualquer (ex.: um áudio mandado no chat do Claude).
+  // Cache pelo conteúdo (sha256): o mesmo arquivo não é transcrito duas vezes.
+  async function transcribeFile(input, { filename, mime } = {}) {
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    if (!bytes.length) throw new Error('o arquivo de áudio veio vazio');
+    if (bytes.length > MAX_AUDIO_BYTES) throw new Error('áudio grande demais para transcrever (máximo 20 MB)');
+    const fmt = audioFormat(filename, mime, bytes);
+    const key = `file|${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+    if (cache[key]) return { text: cache[key].text, model: cache[key].model, format: fmt.ext, cached: true };
+    if (inflight.has(key)) return inflight.get(key);
+    const p = limited(async () => {
+      const m = await resolveModel();
+      if (!m.id) throw new Error('transcrição desativada: o OpenRouter não ofereceu nenhum modelo Whisper (veja monitor_status)');
+      return sendAudio(m, bytes, fmt);
+    })
+      .then((text) => {
+        cache[key] = { text, model: resolved?.id, at: new Date().toISOString() };
+        saveSoon();
+        lastError = null;
+        return { text, model: resolved?.id, format: fmt.ext, cached: false };
+      })
+      .catch((err) => {
+        lastError = `${new Date().toISOString()} ${err.message}`;
+        console.error(`[transcrição] arquivo (${fmt.ext}, ${bytes.length} bytes): ${err.message}`);
+        throw err;
+      })
+      .finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+
   return {
     transcribe,
     transcribeAll,
+    transcribeFile,
     resolveModel,
     info: () => ({
       enabled: resolved ? Boolean(resolved.id) : null,

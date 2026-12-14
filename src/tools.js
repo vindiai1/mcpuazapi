@@ -141,7 +141,7 @@ const instanceParam = z
   .optional()
   .describe('Nome da instância/número do WhatsApp (ex.: "denis vindi"). Veja whatsapp_status.');
 
-export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles }) {
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.3.0' },
     {
@@ -174,6 +174,45 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
     if (results.every((r) => r.error)) throw new Error(results.map((r) => `[${r.inst.name}] ${r.error}`).join(' | '));
     return results;
   }
+
+  server.registerTool(
+    'transcribe_audio',
+    {
+      title: 'Transcrever um arquivo de áudio',
+      description:
+        'Transcreve um áudio que NÃO está no WhatsApp (ex.: um áudio que a pessoa mandou como anexo no chat: .m4a, .mp3, .ogg, .opus, .wav, .webm; até 20 MB), ' +
+        'com o mesmo Whisper usado nos áudios do WhatsApp. ' +
+        'Jeito recomendado quando você tem terminal: chame SEM argumentos; a resposta traz um link de upload (30 min) e o comando curl. ' +
+        'Rode o curl com o caminho do arquivo e a transcrição volta direto na resposta do curl (o arquivo não passa pela conversa). ' +
+        'Também aceita "url" (link https do arquivo) ou "audio_base64" (só para áudios pequenos).',
+      inputSchema: {
+        url: z.string().optional().describe('Link https público do arquivo de áudio'),
+        audio_base64: z.string().optional().describe('Conteúdo do áudio em base64 (só para áudios pequenos, até ~15 MB)'),
+        filename: z.string().optional().describe('Nome do arquivo com extensão (ex.: "Nova Gravação 61.m4a"), ajuda a saber o formato'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    wrap(async ({ url, audio_base64, filename }) => {
+      if (!transcriber) throw new Error('transcrição desativada no servidor (defina OPENROUTER_API_KEY e TRANSCRIBE_AUDIO)');
+      if (audio_base64) {
+        const b64 = audio_base64.replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+        const bytes = new Uint8Array(Buffer.from(b64, 'base64'));
+        return { ...(await transcriber.transcribeFile(bytes, { filename })), bytes: bytes.length };
+      }
+      if (url) {
+        const file = await audioUpload.fromUrl(url);
+        return { ...(await transcriber.transcribeFile(file.bytes, { filename: filename || file.filename, mime: file.mime })), bytes: file.bytes.length };
+      }
+      const { url: uploadUrl, expiresInMinutes } = audioUpload.link();
+      return {
+        uploadUrl,
+        expiresInMinutes,
+        howTo: 'Mande o arquivo com POST nesse link; a resposta (JSON) já traz "text" com a transcrição.',
+        curl: `curl -sS --data-binary @"CAMINHO/DO/ARQUIVO.m4a" "${uploadUrl}?name=audio.m4a"`,
+        curlMultipart: `curl -sS -F file=@"CAMINHO/DO/ARQUIVO.m4a" "${uploadUrl}"`,
+      };
+    }),
+  );
 
   server.registerTool(
     'whatsapp_status',

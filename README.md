@@ -139,6 +139,19 @@ Whisper, a transcrição fica desativada e o log lista as alternativas. As trans
 cache em `DATA_DIR/transcriptions.json` (cada áudio é transcrito uma vez só). `TRANSCRIBE_AUDIO=false`
 desliga a transcrição.
 
+### Áudios de fora do WhatsApp (`transcribe_audio`)
+
+Para transcrever um arquivo de áudio qualquer (ex.: um `.m4a` mandado como anexo no chat do
+Claude), use `transcribe_audio`. Chamada sem argumentos, ela devolve um link de upload assinado
+(30 min) e o comando `curl`; o `POST` do arquivo nesse link já devolve a transcrição em JSON:
+
+```
+curl -sS --data-binary @"Nova Gravação 61.m4a" "<uploadUrl>?name=audio.m4a"
+```
+
+Também aceita `url` (link https do arquivo) ou `audio_base64` (só para áudios pequenos). Limite de
+20 MB por arquivo; mesmo Whisper e mesmo cache (por conteúdo) dos áudios do WhatsApp.
+
 ## Imagens
 
 Com `OPENROUTER_API_KEY`, imagens (comprovantes, notas, prints de erro) são lidas por um modelo de

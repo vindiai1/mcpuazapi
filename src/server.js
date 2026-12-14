@@ -12,6 +12,7 @@ import { createVision } from './vision.js';
 import { createKnowledge, createAlerts } from './knowledge.js';
 import { createStyles } from './style.js';
 import { createRelay } from './relay.js';
+import { createAudioUpload } from './audio-upload.js';
 
 const config = loadConfig();
 const registry = createInstanceRegistry({
@@ -53,6 +54,7 @@ const styles = createStyles({
   baseUrl: config.openrouterBaseUrl,
   resolveModel: suggest ? suggest.resolveModel : null,
 });
+const audioUpload = createAudioUpload({ config, transcriber });
 const monitor = createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay, styles });
 // Aprende o jeito de escrever de cada número 1 min depois de subir (só onde ainda não há perfil recente).
 if (process.env.STYLE_AUTO_LEARN !== 'false' && suggest) setTimeout(() => styles.autoLearn(registry).catch(() => {}), 60_000).unref();
@@ -79,11 +81,12 @@ app.get('/', (_req, res) => {
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
 app.use(monitor.router);
+app.use(audioUpload.router);
 app.use(oauthRouter);
 
 // Endpoint MCP (Streamable HTTP, modo sem sessão: um servidor por requisição).
-app.post('/mcp', requireBearer, express.json({ limit: '1mb' }), async (req, res) => {
-  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles });
+app.post('/mcp', requireBearer, express.json({ limit: '30mb' }), async (req, res) => {
+  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
     transport.close();

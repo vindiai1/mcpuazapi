@@ -52,7 +52,7 @@ before(async () => {
         ] });
       }
       if (req.url === '/openrouter/audio/transcriptions') {
-        sttCalls.push({ auth: req.headers.authorization, type: req.headers['content-type'], hasModel: body.includes('openai/whisper-large-v3-turbo'), hasAudio: body.includes('AUDIO-FALSO') });
+        sttCalls.push({ auth: req.headers.authorization, type: req.headers['content-type'], hasModel: body.includes('openai/whisper-large-v3-turbo'), hasAudio: body.includes('AUDIO-FALSO'), m4a: body.includes('filename="audio.m4a"') && body.includes('audio/mp4') });
         return json({ text: 'pode mandar o orçamento até sexta?' });
       }
       if (req.url === '/files/img1.jpg') return res.writeHead(200, { 'Content-Type': 'image/jpeg' }).end('IMAGEM-FALSA');
@@ -269,7 +269,7 @@ test('fluxo completo', async () => {
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, ['approve_reply', 'chat_details', 'check_numbers', 'delete_knowledge', 'delete_message', 'discard_reply', 'dismiss_alert', 'edit_message',
-      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'message_status', 'monitor_status', 'pin_message', 'react_to_message', 'read_messages', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'update_chat', 'update_group_members', 'whatsapp_status']);
+      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'message_status', 'monitor_status', 'pin_message', 'react_to_message', 'read_messages', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'whatsapp_status']);
   globalThis.__token = token;
 
   const call = async (name, args) => {
@@ -699,4 +699,48 @@ test('funções do atendimento: menu, fixar, leitura, participantes, contato, ba
   assert.deepEqual({ f: last('/send/media').body.file, m: last('/send/media').body.mimetype }, { f: 'data:application/pdf;base64,JVBERi0xLjQK', m: 'application/pdf' });
   const both = await raw('send_media', { chat_id: '5511999999999', type: 'image', instance: 'vindi' });
   assert.ok(both.isError && /file_url ou file_base64/.test(both.content[0].text));
+});
+
+test('transcribe_audio: link de upload, base64 e URL', async () => {
+  const token = globalThis.__token;
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    assert.ok(!r.isError, r.content?.[0]?.text);
+    return JSON.parse(r.content[0].text);
+  };
+  const before = sttCalls.length;
+  const link = await call('transcribe_audio', {});
+  assert.ok(link.uploadUrl.startsWith(`${BASE}/transcribe/`) && /curl/.test(link.curl));
+
+  // upload cru de um .m4a (cabeçalho "ftyp" = formato m4a)
+  const m4a = Buffer.concat([Buffer.from([0, 0, 0, 0x20]), Buffer.from('ftypM4A AUDIO-FALSO m4a')]);
+  const raw = await fetch(`${link.uploadUrl}?name=${encodeURIComponent('Nova Gravação 61.m4a')}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: m4a });
+  assert.equal(raw.status, 200);
+  const rawOut = await raw.json();
+  assert.equal(rawOut.text, 'pode mandar o orçamento até sexta?');
+  assert.equal(rawOut.format, 'm4a');
+  assert.equal(sttCalls.length, before + 1);
+  assert.ok(sttCalls.at(-1).m4a, 'manda para o Whisper como audio.m4a (audio/mp4)');
+
+  // o mesmo arquivo de novo (multipart) vem do cache
+  const fd = new FormData();
+  fd.append('file', new Blob([m4a], { type: 'audio/mp4' }), 'gravacao.m4a');
+  const multi = await (await fetch(link.uploadUrl, { method: 'POST', body: fd })).json();
+  assert.equal(multi.cached, true);
+  assert.equal(sttCalls.length, before + 1);
+
+  // base64 (arquivo diferente) e link inválido
+  const b64 = await call('transcribe_audio', { audio_base64: Buffer.from('AUDIO-FALSO ogg').toString('base64'), filename: 'x.ogg' });
+  assert.equal(b64.format, 'ogg');
+  assert.equal(sttCalls.length, before + 2);
+  const bad = await fetch(`${BASE}/transcribe/abc.def`, { method: 'POST', body: m4a });
+  assert.equal(bad.status, 401);
+  const empty = await fetch(link.uploadUrl, { method: 'POST' });
+  assert.equal(empty.status, 400);
+
+  // URL: só https e nunca endereço interno
+  const http = await rpc(token, 'tools/call', { name: 'transcribe_audio', arguments: { url: 'http://exemplo.com/a.mp3' } });
+  assert.ok(http.isError && /https/.test(http.content[0].text));
+  const priv = await rpc(token, 'tools/call', { name: 'transcribe_audio', arguments: { url: 'https://127.0.0.1/a.mp3' } });
+  assert.ok(priv.isError && /não permitido/.test(priv.content[0].text));
 });
