@@ -82,7 +82,7 @@ function callLabel(m) {
   return `${c?.isVideo ? 'chamada de vídeo' : 'ligação'} ${m.fromMe ? 'feita' : 'recebida'}${dur}`;
 }
 
-function formatMessage(m, transcription, imageDescription) {
+function formatMessage(m, transcription, imageDescription, documentContent) {
   const isCall = /call/i.test(String(m.messageType || ''));
   return clean({
     id: m.messageid || m.id,
@@ -94,6 +94,8 @@ function formatMessage(m, transcription, imageDescription) {
     text: isCall ? callLabel(m) : messageText(m),
     transcription: transcription || undefined,
     imageContent: imageDescription || undefined,
+    documentContent: documentContent || undefined,
+    fileName: m.content && typeof m.content === 'object' ? m.content.fileName || undefined : undefined,
     replyTo: m.quoted || undefined,
     reactionTo: m.reaction || undefined,
     edited: m.edited ? true : undefined,
@@ -338,7 +340,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       title: 'Ler mensagens',
       description:
         'Lê as mensagens de um grupo ou conversa, das mais antigas para as mais recentes dentro da página. offset=0 traz as mais recentes; use nextOffset para voltar no histórico. ' +
-        'Áudios vêm com o texto em "transcription", imagens com o conteúdo lido em "imageContent"; ligações aparecem como mensagens do tipo call.',
+        'Áudios vêm com o texto em "transcription", imagens com o conteúdo lido em "imageContent", PDFs em "documentContent"; ligações aparecem como mensagens do tipo call. ' +
+        'Para mensagens mais antigas do que as guardadas, use fetch_history.',
       inputSchema: {
         chat_id: z.string().describe('Id do grupo (…@g.us) ou do contato (número com DDI ou …@s.whatsapp.net)'),
         instance: instanceParam,
@@ -349,19 +352,24 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           .default(true)
           .describe('Transcrever os áudios (até 15 por chamada; ficam em cache, então ler de novo não custa nada)'),
         read_images: z.boolean().default(true).describe('Ler o conteúdo das imagens (até 8 por chamada; com cache)'),
+        read_documents: z.boolean().default(true).describe('Ler o conteúdo dos PDFs (notas, pedidos; até 5 por chamada; com cache)'),
       },
       annotations: READ,
     },
-    wrap(async ({ chat_id, instance, limit, offset, transcribe_audio, read_images }) => {
+    wrap(async ({ chat_id, instance, limit, offset, transcribe_audio, read_images, read_documents }) => {
       const inst = await registry.get(instance);
       const chatid = toChatId(chat_id);
       const r = await inst.client.findMessages({ chatid, limit, offset });
       const raw = (r?.messages || []).slice().sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0));
-      const [transcripts, images] = await Promise.all([
+      const [transcripts, images, docs] = await Promise.all([
         transcribe_audio && transcriber ? transcriber.transcribeAll(inst, raw, 15) : new Map(),
         read_images && vision ? vision.describeAll(inst, raw, 8, (m) => messageText(m) || '') : new Map(),
+        read_documents && vision ? vision.readDocuments(inst, raw, 5, (m) => messageText(m) || '') : new Map(),
       ]);
-      const messages = raw.map((m) => formatMessage(m, transcripts.get(m.messageid || m.id), images.get(m.messageid || m.id)));
+      const messages = raw.map((m) => {
+        const id = m.messageid || m.id;
+        return formatMessage(m, transcripts.get(id), images.get(id), docs.get(id));
+      });
       return clean({
         instance: inst.name,
         chat: chatid,
@@ -369,6 +377,109 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         messages,
         hasMore: r?.pagination?.hasMore,
         nextOffset: r?.pagination?.hasMore ? r.pagination.nextOffset : undefined,
+      });
+    }),
+  );
+
+  server.registerTool(
+    'fetch_history',
+    {
+      title: 'Buscar histórico antigo',
+      description:
+        'Pede ao celular conectado mensagens MAIS ANTIGAS de um grupo ou conversa (além das que a uazapi já guardou) e devolve tudo, ' +
+        'das mais antigas para as mais recentes, em formato compacto. Só leitura: nada é enviado. Pode levar até ~2 minutos. ' +
+        'Se "complete" vier false, chame de novo para continuar voltando no tempo. Com read_documents, lê o conteúdo dos PDFs (notas/pedidos).',
+      inputSchema: {
+        chat_id: z.string().describe('Id do grupo (…@g.us) ou do contato'),
+        instance: instanceParam,
+        max_messages: z.number().int().min(50).max(5000).default(1000).describe('Quantas mensagens antigas pedir ao celular nesta chamada'),
+        since: z.string().optional().describe('Parar ao chegar nesta data (AAAA-MM-DD); também filtra o resultado'),
+        read_documents: z.boolean().default(false).describe('Ler o conteúdo dos PDFs encontrados (com cache)'),
+        max_documents: z.number().int().min(1).max(60).default(20).describe('Máximo de PDFs a ler nesta chamada (os mais antigos sem cache primeiro)'),
+        types: z.array(z.string()).optional().describe('Só estes tipos no resultado (ex.: ["DocumentMessage","Conversation","ExtendedTextMessage"])'),
+      },
+      annotations: READ,
+    },
+    wrap(async ({ chat_id, instance, max_messages, since, read_documents, max_documents, types }) => {
+      const inst = await registry.get(instance);
+      const chatid = toChatId(chat_id);
+      const started = Date.now();
+      const deadline = started + 110_000;
+      const sinceMs = since ? Date.parse(`${since}T00:00:00-03:00`) : 0;
+      const tsMs = (v) => {
+        const n = Number(v || 0);
+        return n < 1e12 ? n * 1000 : n;
+      };
+      const all = new Map();
+      const add = (m) => {
+        const id = m?.messageid || m?.id;
+        if (id && !all.has(id)) all.set(id, m);
+      };
+      async function readStored() {
+        for (let offset = 0; offset < 20000; offset += 200) {
+          const r = await inst.client.findMessages({ chatid, limit: 200, offset });
+          for (const m of r?.messages || []) all.set(m.messageid || m.id, m);
+          if (!r?.pagination?.hasMore || Date.now() > deadline + 20_000) break;
+        }
+      }
+      await readStored();
+      const oldest = () => [...all.values()].reduce((o, m) => (!o || tsMs(m.messageTimestamp) < tsMs(o.messageTimestamp) ? m : o), null);
+      const o = oldest();
+      let body = { number: chatid, ...(o ? { messageid: o.messageid || o.id, timestamp: tsMs(o.messageTimestamp), fromMe: Boolean(o.fromMe) } : {}) };
+      let requested = 0;
+      let pages = 0;
+      let stop = null;
+      while (!stop) {
+        if (requested >= max_messages) stop = 'limite desta chamada';
+        else if (Date.now() > deadline) stop = 'tempo desta chamada';
+        if (stop) break;
+        let r;
+        try {
+          r = await inst.client.historySync({ ...body, count: Math.min(100, max_messages - requested) });
+        } catch (err) {
+          stop = `erro: ${err.message}`;
+          break;
+        }
+        pages++;
+        const got = r?.messages || [];
+        requested += Math.max(got.length, 1);
+        got.forEach(add);
+        if (r?.status === 'blocked' || r?.success === false) stop = `o celular não entregou mais (${r?.error || r?.status})`;
+        else if (r?.has_more === false) stop = 'início da conversa';
+        else if (r?.history_access === 'unavailable') stop = 'o celular não dá acesso a mensagens mais antigas';
+        else if (!r?.next_request) stop = r?.status === 'timeout' || r?.status === 'pending' ? 'o celular demorou a responder (tente de novo)' : 'sem próxima página';
+        else if (!got.length && r?.status !== 'completed') stop = 'o celular demorou a responder (tente de novo)';
+        else body = r.next_request;
+        const ol = oldest();
+        if (!stop && sinceMs && ol && tsMs(ol.messageTimestamp) < sinceMs) stop = `chegou em ${since}`;
+      }
+      // as mensagens sincronizadas ficam salvas na uazapi: relê para pegar o formato completo
+      await readStored().catch(() => {});
+      let raw = [...all.values()].sort((a, b) => tsMs(a.messageTimestamp) - tsMs(b.messageTimestamp));
+      if (sinceMs) raw = raw.filter((m) => tsMs(m.messageTimestamp) >= sinceMs);
+      const docs = read_documents && vision ? await vision.readDocuments(inst, raw, max_documents, (m) => messageText(m) || '') : new Map();
+      let messages = raw.map((m) => {
+        const f = formatMessage(m, undefined, undefined, docs.get(m.messageid || m.id));
+        delete f.chat;
+        delete f.senderId;
+        delete f.status;
+        if (f.text && f.text.length > 600) f.text = `${f.text.slice(0, 600)}…`;
+        return f;
+      });
+      if (types?.length) messages = messages.filter((m) => types.some((t) => String(m.type || '').toLowerCase() === t.toLowerCase()));
+      const complete = /início da conversa|não dá acesso|chegou em/.test(stop || '');
+      return clean({
+        instance: inst.name,
+        chat: chatid,
+        count: messages.length,
+        oldest: raw[0] ? fmtTime(raw[0].messageTimestamp) : undefined,
+        newest: raw.length ? fmtTime(raw[raw.length - 1].messageTimestamp) : undefined,
+        historyRequests: pages,
+        stoppedBecause: stop,
+        complete,
+        tip: complete ? undefined : 'Chame fetch_history de novo para continuar voltando no tempo.',
+        documentsRead: docs.size || undefined,
+        messages,
       });
     }),
   );

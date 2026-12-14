@@ -9,7 +9,7 @@ export class UazapiError extends Error {
 }
 
 export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
-  async function request(method, path, { body, query } = {}) {
+  async function request(method, path, { body, query, timeoutMs: perCall } = {}) {
     const url = new URL(baseUrl + path);
     if (query) for (const [k, v] of Object.entries(query)) if (v !== undefined) url.searchParams.set(k, String(v));
     const res = await fetch(url, {
@@ -20,7 +20,7 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(perCall || timeoutMs),
     });
     const text = await res.text();
     let data;
@@ -77,6 +77,11 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000 }) {
     addWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'add', ...cfg } }),
     updateWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'update', ...cfg } }),
 
+    // Pede ao celular mensagens mais antigas do chat (antes da âncora). Com sync, já devolve o lote.
+    historySync: (body) => {
+      const { requestId, sync, ...rest } = body || {};
+      return request('POST', '/message/history-sync', { body: { count: 100, ...rest, sync: true, timeoutMs: 25000 }, timeoutMs: 45000 });
+    },
     download: ({ id, transcribe = false, generate_mp3 }) =>
       request('POST', '/message/download', {
         body: { id, return_link: true, return_base64: false, transcribe, ...(generate_mp3 === undefined ? {} : { generate_mp3 }) },

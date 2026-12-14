@@ -23,6 +23,8 @@ const webhooks = { 'denis vindi': [{ id: 'w0', url: 'https://outro-sistema.examp
 const aiCalls = [];
 const sttCalls = [];
 const visionCalls = [];
+const historyCalls = [];
+const historyStored = [{ messageid: 'H4', chatid: 'H1@g.us', senderName: 'GIBA', text: 'chegou a 4521?', messageTimestamp: 1765000000000 }];
 const nextAiReply = [];
 const ANA = '5511999999999@s.whatsapp.net';
 const calls = [];
@@ -52,11 +54,13 @@ before(async () => {
         return json({ text: 'pode mandar o orçamento até sexta?' });
       }
       if (req.url === '/files/img1.jpg') return res.writeHead(200, { 'Content-Type': 'image/jpeg' }).end('IMAGEM-FALSA');
+      if (req.url === '/files/nota1.pdf') return res.writeHead(200, { 'Content-Type': 'application/pdf' }).end('%PDF-FALSO');
       if (req.url === '/files/aud1.mp3') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end('AUDIO-FALSO');
       if (req.url === '/openrouter/chat/completions') {
         const parsed = JSON.parse(body);
         if (parsed.model === 'google/gemini-3-flash') {
           visionCalls.push(parsed);
+          if (parsed.messages[0].content.some((c) => c.type === 'file')) return json({ choices: [{ message: { content: 'Nota fiscal 4521, emitida em 01/11/2026 por GIBA para Crown Mobile; 50 iPhones; total US$ 30.000' } }] });
           return json({ choices: [{ message: { content: 'DADOS DE PAGAMENTO: comprovante de PIX de R$ 1.500,00 para a chave 7d2c9a10-1234-4abc-9def-0123456789ab' } }] });
         }
         aiCalls.push({ auth: req.headers.authorization, ...parsed });
@@ -88,6 +92,19 @@ before(async () => {
       const reqBody = body ? JSON.parse(body) : {};
       if (req.url === '/group/info' && reqBody.groupjid !== '120363000000000001@g.us') return json({ JID: reqBody.groupjid, Name: GROUP_NAMES[reqBody.groupjid] || 'Outro', Participants: [] });
       if (req.url === '/group/info') return json({ JID: '120363000000000001@g.us', Name: GROUP_NAMES['120363000000000001@g.us'], Participants: [{ JID: '1@lid', PhoneNumber: '5511999999999@s.whatsapp.net', DisplayName: 'Ana', IsAdmin: true }, { JID: '2@lid', DisplayName: 'Beto' }] });
+      if (req.url === '/message/find' && reqBody.chatid === 'H1@g.us') {
+        const stored = historyStored.slice().sort((a, b) => b.messageTimestamp - a.messageTimestamp);
+        return json({ messages: stored.slice(reqBody.offset, reqBody.offset + reqBody.limit), pagination: { hasMore: reqBody.offset + reqBody.limit < stored.length, nextOffset: reqBody.offset + reqBody.limit } });
+      }
+      if (req.url === '/message/history-sync') {
+        historyCalls.push(reqBody);
+        const page = reqBody.messageid === 'H3'
+          ? { messages: [{ messageid: 'H1', chatid: 'H1@g.us', senderName: 'GIBA', messageType: 'DocumentMessage', content: { fileName: 'nota-4521.pdf', mimetype: 'application/pdf' }, messageTimestamp: 1761998400000 }], has_more: false, next_request: null, status: 'completed' }
+          : { messages: [{ messageid: 'H2', chatid: 'H1@g.us', senderName: 'GIBA', text: 'segue a nota 4521', messageTimestamp: 1762000000000 }, { messageid: 'H3', chatid: 'H1@g.us', senderName: 'GIBA', text: 'pedido 4521 saindo', messageTimestamp: 1761999000000 }], has_more: true, next_request: { number: 'H1@g.us', messageid: 'H3', timestamp: 1761999000000, fromMe: false, requestId: 'x' }, status: 'completed' };
+        historyStored.push(...page.messages);
+        return json({ success: true, sync: true, ...page });
+      }
+      if (req.url === '/message/download' && reqBody.id === 'H1') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/nota1.pdf`, mimetype: 'application/pdf' });
       if (req.url === '/message/find' && reqBody.messageType === 'call') {
         return json({ messages: [{ messageid: 'CALL1', chatid: ANA, messageType: 'call', fromMe: true, callPeer: { jid: ANA, name: 'Ana' }, content: { duration: 300, isVideo: false }, messageTimestamp: Date.now() - 10 * 60 * 1000 }] });
       }
@@ -215,7 +232,8 @@ test('fluxo completo', async () => {
 
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['approve_reply', 'delete_knowledge', 'discard_reply', 'dismiss_alert', 'get_group', 'get_knowledge', 'get_media_link', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_pending_replies', 'mark_as_read', 'monitor_status', 'react_to_message', 'read_messages', 'save_knowledge', 'send_message', 'whatsapp_status']);
+  assert.deepEqual(names, ['approve_reply', 'delete_knowledge', 'discard_reply', 'dismiss_alert',
+      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_pending_replies', 'mark_as_read', 'monitor_status', 'react_to_message', 'read_messages', 'save_knowledge', 'send_message', 'whatsapp_status']);
 
   const call = async (name, args) => {
     const r = await rpc(token, 'tools/call', { name, arguments: args });
@@ -506,4 +524,22 @@ test('repasse obrigatório e conhecimento vindo das variáveis', async () => {
   assert.equal(st.relay.missing, 1);
   assert.equal(st.relay.wrongGroup, 1);
   assert.ok(st.knowledgeEntries.some((e) => e.startsWith('Crown Mobile')));
+});
+
+test('histórico antigo (history-sync) e leitura de PDF', async () => {
+  const token = await oauthLogin();
+  const r = await rpc(token, 'tools/call', { name: 'fetch_history', arguments: { instance: 'denis paraguay', chat_id: 'H1@g.us', read_documents: true } });
+  assert.ok(!r.isError, r.content[0].text);
+  const d = JSON.parse(r.content[0].text);
+  assert.deepEqual(d.messages.map((m) => m.id), ['H1', 'H3', 'H2', 'H4']);
+  assert.equal(d.complete, true);
+  assert.equal(d.stoppedBecause, 'início da conversa');
+  // 1º pedido ancorado na mais antiga guardada; 2º usa o next_request sem o requestId (evita 409)
+  assert.equal(historyCalls[0].messageid, 'H4');
+  assert.equal(historyCalls[0].sync, true);
+  assert.equal(historyCalls[1].messageid, 'H3');
+  assert.equal(historyCalls[1].requestId, undefined);
+  assert.match(d.messages[0].documentContent, /Nota fiscal 4521/);
+  assert.equal(d.messages[0].fileName, 'nota-4521.pdf');
+  assert.ok(visionCalls.some((c) => c.messages[0].content.some((x) => x.type === 'file' && x.file.file_data.startsWith('data:application/pdf;base64,'))));
 });

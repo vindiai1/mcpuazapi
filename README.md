@@ -22,7 +22,8 @@ O admin token é usado apenas para `GET /instance/all` e nunca sai do servidor.
 | `get_group` | Detalhes de um grupo (descrição, configurações, nº de membros) |
 | `list_group_members` | Membros do grupo com nome, telefone e papel (admin/membro) |
 | `list_chats` | Conversas recentes (grupos/contatos, filtro de não lidas) |
-| `read_messages` | Lê mensagens de um grupo ou conversa (paginado) |
+| `read_messages` | Lê mensagens de um grupo ou conversa (paginado), com áudios transcritos, imagens e PDFs lidos |
+| `fetch_history` | Pede ao celular mensagens mais antigas que as guardadas (`/message/history-sync`), opcionalmente lendo os PDFs |
 | `get_media_link` | Link para baixar a mídia de uma mensagem |
 | `send_message` | Envia texto para grupo/contato, podendo citar uma mensagem e mencionar pessoas |
 | `react_to_message` | Reage com emoji |
