@@ -108,6 +108,7 @@ As sugestões ficam em `DATA_DIR/suggestions.json` (na Railway, um volume em `/d
 | `ALLOW_SEND` | não | `false` para somente leitura |
 | `MAX_UPLOAD_MB` | não | Tamanho máximo do arquivo mandado pelo link de upload do `send_media` (padrão 100) |
 | `TIMEZONE` | não | Fuso dos horários exibidos (padrão `America/Sao_Paulo`) |
+| `OPENROUTER_MANAGEMENT_KEY` | não | Management key do OpenRouter com permissão **Billing: Read Only**, só para `openrouter_credits` ler o saldo da conta |
 
 ## Deploy na Railway
 
@@ -168,6 +169,14 @@ O envio acontece na hora e a resposta do `curl` confirma (`sent`, `id`). O servi
 só em memória, entrega para a uazapi por um link interno curto (`/outbox/…`, 10 min, poucas leituras)
 e apaga depois do envio; se a uazapi não conseguir baixar, tenta de novo em base64. Quem tem o link
 não consegue trocar o destino, e não existe rota que liste arquivos. Limite: `MAX_UPLOAD_MB` (100).
+
+## Saldo do OpenRouter (`openrouter_credits`)
+
+Mostra o saldo da conta OpenRouter em dólares: `total_credits`, `total_usage` e `remaining`, mais
+`low: true` quando o saldo está em `alert_below` ou menos (padrão US$ 15). O endpoint `/credits` do
+OpenRouter só aceita uma **management key**: crie uma em openrouter.ai/settings/management-keys
+(Access level: Custom, Billing: Read Only, o resto None) e salve na Railway como
+`OPENROUTER_MANAGEMENT_KEY`. A chave nunca é devolvida nem logada; o saldo aparece no log ao subir.
 
 ## Imagens
 

@@ -25,6 +25,7 @@ const styleCalls = [];
 const sttCalls = [];
 const visionCalls = [];
 const historyCalls = [];
+const creditCalls = [];
 const historyStored = [{ messageid: 'H4', chatid: 'H1@g.us', senderName: 'GIBA', text: 'chegou a 4521?', messageTimestamp: 1765000000000 }];
 const nextAiReply = [];
 const ANA = '5511999999999@s.whatsapp.net';
@@ -51,6 +52,11 @@ before(async () => {
           { id: 'google/gemini-3-flash', name: 'Gemini 3 Flash', created: 1788000000, architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
           { id: 'google/gemini-3-flash-lite', name: 'Gemini 3 Flash Lite', created: 1789000000, architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
         ] });
+      }
+      if (req.url === '/openrouter/credits') {
+        creditCalls.push(req.headers.authorization);
+        if (req.headers.authorization !== 'Bearer mgmt-falsa-de-teste') return res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: { code: 403, message: 'Only management keys can perform this operation' } }));
+        return json({ data: { total_credits: 120.5, total_usage: 107.25 } });
       }
       if (req.url === '/openrouter/audio/transcriptions') {
         sttCalls.push({ auth: req.headers.authorization, type: req.headers['content-type'], hasModel: body.includes('openai/whisper-large-v3-turbo'), hasAudio: body.includes('AUDIO-FALSO'), m4a: body.includes('filename="audio.m4a"') && body.includes('audio/mp4') });
@@ -193,6 +199,7 @@ before(async () => {
       STYLE_AUTO_LEARN: 'false',
       UAZAPI_MIN_GAP_MS: '20',
       OPENROUTER_API_KEY: 'chave-falsa-de-teste',
+      OPENROUTER_MANAGEMENT_KEY: 'mgmt-falsa-de-teste',
       OPENROUTER_BASE_URL: `http://127.0.0.1:${mock.address().port}/openrouter`,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -279,7 +286,7 @@ test('fluxo completo', async () => {
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, ['approve_reply', 'chat_details', 'check_numbers', 'delete_knowledge', 'delete_message', 'discard_reply', 'dismiss_alert', 'edit_message',
-      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'message_status', 'monitor_status', 'pin_message', 'react_to_message', 'read_messages', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'whatsapp_status']);
+      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'message_status', 'monitor_status', 'openrouter_credits', 'pin_message', 'react_to_message', 'read_messages', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'whatsapp_status']);
   globalThis.__token = token;
 
   const call = async (name, args) => {
@@ -287,6 +294,12 @@ test('fluxo completo', async () => {
     assert.ok(!r.isError, r.content?.[0]?.text);
     return JSON.parse(r.content[0].text);
   };
+
+  const saldo = await call('openrouter_credits', {});
+  assert.deepEqual([saldo.total_credits, saldo.total_usage, saldo.remaining, saldo.low], [120.5, 107.25, 13.25, true]);
+  assert.equal((await call('openrouter_credits', { alert_below: 10 })).low, false);
+  assert.ok(creditCalls.every((a) => a === 'Bearer mgmt-falsa-de-teste'), 'usa a management key');
+  assert.ok(!JSON.stringify(saldo).includes('mgmt-falsa'), 'a chave não pode vazar');
 
   const status = await call('whatsapp_status', {});
   assert.deepEqual(status.instances.map((i) => i.instance).sort(), ['denis paraguay', 'denis vindi'], 'só as instâncias liberadas');

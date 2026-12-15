@@ -62,6 +62,8 @@ export function loadConfig() {
     dataDir: optional('DATA_DIR', './data'),
     openrouterApiKey: optional('OPENROUTER_API_KEY', ''),
     openrouterBaseUrl: optional('OPENROUTER_BASE_URL', 'https://openrouter.ai/api/v1'),
+    // Management key do OpenRouter (Billing: Read Only), só para ler o saldo da conta (openrouter_credits).
+    openrouterManagementKey: optional('OPENROUTER_MANAGEMENT_KEY', ''),
     // Id exato do modelo no OpenRouter; vazio = escolhe o DeepSeek 4.1 automaticamente.
     aiModel: optional('AI_MODEL', ''),
     aiInstructions: optional('AI_INSTRUCTIONS', ''),

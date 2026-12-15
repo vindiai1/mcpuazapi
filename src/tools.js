@@ -157,7 +157,7 @@ export function sendMediaVia(inst, { chat_id, type, file, mimetype, caption, fil
   );
 }
 
-export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload }) {
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.3.0' },
     {
@@ -863,6 +863,23 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       },
       wrap(async ({ instance, profile }) => styles.set((await registry.get(instance)).name, profile)),
+    );
+  }
+
+  if (credits) {
+    server.registerTool(
+      'openrouter_credits',
+      {
+        title: 'Saldo de créditos do OpenRouter',
+        description:
+          'Mostra o saldo da conta OpenRouter em dólares: total_credits (comprado), total_usage (gasto) e remaining (o que sobra). ' +
+          'low = true quando remaining está em alert_below ou menos (padrão US$ 15). Só lê, não muda nada.',
+        inputSchema: {
+          alert_below: z.number().min(0).optional().describe('Limite em US$ para marcar low = true (padrão 15)'),
+        },
+        annotations: READ,
+      },
+      wrap(async ({ alert_below }) => credits({ alertBelow: alert_below ?? 15 })),
     );
   }
 

@@ -14,6 +14,7 @@ import { createStyles } from './style.js';
 import { createRelay } from './relay.js';
 import { createAudioUpload } from './audio-upload.js';
 import { createFileUpload } from './file-upload.js';
+import { createCreditsChecker } from './credits.js';
 
 const config = loadConfig();
 const registry = createInstanceRegistry({
@@ -57,6 +58,11 @@ const styles = createStyles({
 });
 const audioUpload = createAudioUpload({ config, transcriber });
 const fileUpload = config.allowSend ? createFileUpload({ config, registry, sendToWhatsApp: sendMediaVia }) : null;
+const credits = createCreditsChecker({
+  managementKey: config.openrouterManagementKey,
+  apiKey: config.openrouterApiKey,
+  baseUrl: config.openrouterBaseUrl,
+});
 const monitor = createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay, styles });
 // Aprende o jeito de escrever de cada número 1 min depois de subir (só onde ainda não há perfil recente).
 if (process.env.STYLE_AUTO_LEARN !== 'false' && suggest) setTimeout(() => styles.autoLearn(registry).catch(() => {}), 60_000).unref();
@@ -89,7 +95,7 @@ app.use(oauthRouter);
 
 // Endpoint MCP (Streamable HTTP, modo sem sessão: um servidor por requisição).
 app.post('/mcp', requireBearer, express.json({ limit: '30mb' }), async (req, res) => {
-  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload });
+  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
     transport.close();
@@ -124,4 +130,8 @@ app.listen(config.port, () => {
     })
     .catch((err) => console.error(`[uazapi] falha ao listar instâncias: ${err.message}`))
     .then(() => monitor.ensureWebhooks());
+  // Saldo do OpenRouter no log da inicialização (só números, nunca a chave).
+  credits()
+    .then((c) => console.log(`[openrouter] saldo: US$ ${c.remaining} (créditos ${c.total_credits} - uso ${c.total_usage})${c.low ? ' — BAIXO' : ''}`))
+    .catch((err) => console.warn(`[openrouter] saldo indisponível: ${err.message}`));
 });
