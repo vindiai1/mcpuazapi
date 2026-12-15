@@ -106,6 +106,7 @@ As sugestões ficam em `DATA_DIR/suggestions.json` (na Railway, um volume em `/d
 | `AUTH_SECRET` | sim | Segredo aleatório, mín. 32 caracteres |
 | `PUBLIC_URL` | não | URL pública; na Railway usa `RAILWAY_PUBLIC_DOMAIN` automaticamente |
 | `ALLOW_SEND` | não | `false` para somente leitura |
+| `MAX_UPLOAD_MB` | não | Tamanho máximo do arquivo mandado pelo link de upload do `send_media` (padrão 100) |
 | `TIMEZONE` | não | Fuso dos horários exibidos (padrão `America/Sao_Paulo`) |
 
 ## Deploy na Railway
@@ -151,6 +152,22 @@ curl -sS --data-binary @"Nova Gravação 61.m4a" "<uploadUrl>?name=audio.m4a"
 
 Também aceita `url` (link https do arquivo) ou `audio_base64` (só para áudios pequenos). Limite de
 20 MB por arquivo; mesmo Whisper e mesmo cache (por conteúdo) dos áudios do WhatsApp.
+
+## Enviar arquivos do computador (`send_media` com link de upload)
+
+Para mandar um vídeo, PDF ou planilha que está no computador ou na sessão, sem link público,
+chame `send_media` **sem** `file_url` e **sem** `file_base64`, já com `chat_id`, `instance`, `type`
+(`document` manda sem perder qualidade), `file_name` e `caption`. A resposta traz um link de upload
+assinado (30 min, uso único) com o destino gravado dentro dele, e o comando `curl`:
+
+```
+curl -sS -F file=@"Apresentação.mp4" "<uploadUrl>"
+```
+
+O envio acontece na hora e a resposta do `curl` confirma (`sent`, `id`). O servidor guarda o arquivo
+só em memória, entrega para a uazapi por um link interno curto (`/outbox/…`, 10 min, poucas leituras)
+e apaga depois do envio; se a uazapi não conseguir baixar, tenta de novo em base64. Quem tem o link
+não consegue trocar o destino, e não existe rota que liste arquivos. Limite: `MAX_UPLOAD_MB` (100).
 
 ## Imagens
 
