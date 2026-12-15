@@ -29,6 +29,7 @@ const historyStored = [{ messageid: 'H4', chatid: 'H1@g.us', senderName: 'GIBA',
 const nextAiReply = [];
 const ANA = '5511999999999@s.whatsapp.net';
 const calls = [];
+const outboxDownloads = [];
 const flaky = {};
 let mock, child, logs = '';
 
@@ -143,6 +144,15 @@ before(async () => {
       if (req.url === '/message/download') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/aud1.mp3`, mimetype: 'audio/mpeg', _req: reqBody });
       if (req.url === '/chat/find') return json({ chats: [{ wa_chatid: 'STYLE@g.us', wa_name: 'Equipe' }, { wa_chatid: 'status@broadcast' }], pagination: { hasMore: false } });
       if (['/message/edit', '/message/delete', '/chat/read', '/chat/pin', '/chat/archive', '/chat/mute'].includes(req.url)) return json({ status: 'ok' });
+      if (req.url === '/send/media' && /\/outbox\//.test(String(reqBody.file || ''))) {
+        // uazapi simulada: baixa o arquivo do link do servidor, como a real faria
+        return fetch(reqBody.file).then(async (r) => {
+          const buf = Buffer.from(await r.arrayBuffer());
+          outboxDownloads.push({ status: r.status, type: r.headers.get('content-type'), bytes: buf.length, text: buf.toString('utf8') });
+          if (reqBody.docName === 'falha-link.pdf' || !r.ok) return res.writeHead(500).end('{"error":"download failed"}');
+          json({ messageid: 'NEWF', chatid: reqBody.number, status: 'Pending' });
+        });
+      }
       if (['/send/media', '/send/location', '/send/contact'].includes(req.url)) return json({ messageid: 'NEW2', chatid: reqBody.number, status: 'Pending' });
       if (req.url === '/chat/details') return json({ wa_chatid: reqBody.number, wa_contactName: 'Ana', wa_isBusiness: true, wa_unreadCount: 2, wa_isPinned: false });
       if (req.url === '/chat/check') return json(reqBody.numbers.map((n) => ({ query: n, isInWhatsapp: true, jid: `${n}@s.whatsapp.net` })));
@@ -697,7 +707,7 @@ test('funções do atendimento: menu, fixar, leitura, participantes, contato, ba
 
   await call('send_media', { chat_id: '5511999999999', type: 'document', file_base64: 'JVBERi0xLjQK', mime_type: 'application/pdf', file_name: 'pedido.pdf', instance: 'vindi' });
   assert.deepEqual({ f: last('/send/media').body.file, m: last('/send/media').body.mimetype }, { f: 'data:application/pdf;base64,JVBERi0xLjQK', m: 'application/pdf' });
-  const both = await raw('send_media', { chat_id: '5511999999999', type: 'image', instance: 'vindi' });
+  const both = await raw('send_media', { chat_id: '5511999999999', type: 'image', file_url: 'https://example.com/a.jpg', file_base64: 'AAAA', instance: 'vindi' });
   assert.ok(both.isError && /file_url ou file_base64/.test(both.content[0].text));
 });
 
@@ -743,4 +753,55 @@ test('transcribe_audio: link de upload, base64 e URL', async () => {
   assert.ok(http.isError && /https/.test(http.content[0].text));
   const priv = await rpc(token, 'tools/call', { name: 'transcribe_audio', arguments: { url: 'https://127.0.0.1/a.mp3' } });
   assert.ok(priv.isError && /não permitido/.test(priv.content[0].text));
+});
+
+test('send_media: link de upload manda arquivo local como documento', async () => {
+  const token = globalThis.__token;
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    assert.ok(!r.isError, r.content?.[0]?.text);
+    return JSON.parse(r.content[0].text);
+  };
+  const last = (url) => calls.filter((c) => c.url === url).at(-1);
+  const link = await call('send_media', { chat_id: '+55 11 99999-9999', type: 'document', file_name: 'Apresentação GoldPrime.mp4', caption: '*Vídeo*', instance: 'vindi' });
+  assert.ok(link.uploadUrl.startsWith(`${BASE}/send-file/`) && /curl -sS -F file=@/.test(link.curl));
+  assert.equal(link.instance, 'denis vindi');
+  assert.equal(link.chat, '5511999999999@s.whatsapp.net');
+
+  // multipart (curl -F): envia na hora, por link interno que a uazapi baixa
+  const video = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypmp42 VIDEO-FALSO')]);
+  const fd = new FormData();
+  fd.append('file', new Blob([video]), 'qualquer-nome.mp4');
+  const up = await fetch(link.uploadUrl, { method: 'POST', body: fd });
+  const out = await up.json();
+  assert.equal(up.status, 200, JSON.stringify(out));
+  assert.deepEqual({ sent: out.sent, id: out.id, via: out.via, name: out.fileName, mime: out.mime, bytes: out.bytes }, { sent: true, id: 'NEWF', via: 'link', name: 'Apresentação GoldPrime.mp4', mime: 'video/mp4', bytes: video.length });
+  const req = last('/send/media').body;
+  assert.deepEqual({ n: req.number, t: req.type, d: req.docName, c: req.caption, m: req.mimetype }, { n: '5511999999999@s.whatsapp.net', t: 'document', d: 'Apresentação GoldPrime.mp4', c: '*Vídeo*', m: 'video/mp4' });
+  assert.deepEqual({ s: outboxDownloads.at(-1).status, b: outboxDownloads.at(-1).bytes, ty: outboxDownloads.at(-1).type }, { s: 200, b: video.length, ty: 'video/mp4' });
+  assert.match(req.file, /^http:\/\/127\.0\.0\.1:\d+\/outbox\//);
+
+  // o arquivo some depois do envio e o link de upload não serve de novo
+  const gone = await fetch(req.file);
+  assert.equal(gone.status, 404);
+  const again = await fetch(link.uploadUrl, { method: 'POST', body: video });
+  assert.equal(again.status, 409);
+
+  // upload cru (--data-binary) com nome pela query, e fallback para base64 se a uazapi não baixar
+  const link2 = await call('send_media', { chat_id: '5511999999999', type: 'document', instance: 'paraguay' });
+  const pdf = Buffer.from('%PDF-1.4 falso');
+  const failLink = await fetch(`${link2.uploadUrl}?name=falha-link.pdf`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: pdf });
+  const out2 = await failLink.json();
+  assert.equal(failLink.status, 200, JSON.stringify(out2));
+  assert.equal(out2.via, 'base64');
+  assert.equal(out2.instance, 'denis paraguay');
+  assert.deepEqual({ f: last('/send/media').body.file, m: last('/send/media').body.mimetype }, { f: `data:application/pdf;base64,${pdf.toString('base64')}`, m: 'application/pdf' });
+
+  // link falso, vazio, e destino não pode ser trocado
+  assert.equal((await fetch(`${BASE}/send-file/abc.def`, { method: 'POST', body: pdf })).status, 401);
+  const tampered = link.uploadUrl.replace(/\/send-file\/([^.]+)\./, (_m, p) => `/send-file/${Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(p, 'base64url').toString()), c: '5599888887777' })).toString('base64url')}.`);
+  assert.equal((await fetch(tampered, { method: 'POST', body: pdf })).status, 401);
+  const link3 = await call('send_media', { chat_id: '5511999999999', type: 'document', instance: 'vindi' });
+  assert.equal((await fetch(link3.uploadUrl, { method: 'POST' })).status, 400);
+  assert.equal((await fetch(`${BASE}/outbox/abc.def`)).status, 404);
 });

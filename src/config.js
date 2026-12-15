@@ -81,5 +81,7 @@ export function loadConfig() {
       .filter(Boolean),
     // Se "false", o servidor só lê (a ferramenta de envio fica desativada).
     allowSend: optional('ALLOW_SEND', 'true').toLowerCase() !== 'false',
+    // Tamanho máximo (MB) de um arquivo mandado pelo link de upload do send_media.
+    maxUploadMb: Number(optional('MAX_UPLOAD_MB', '100')),
   };
 }

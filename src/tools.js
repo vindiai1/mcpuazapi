@@ -141,7 +141,23 @@ const instanceParam = z
   .optional()
   .describe('Nome da instância/número do WhatsApp (ex.: "denis vindi"). Veja whatsapp_status.');
 
-export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload }) {
+// Monta o pedido /send/media da uazapi (usado pela ferramenta e pelo upload de arquivos).
+export function sendMediaVia(inst, { chat_id, type, file, mimetype, caption, file_name, reply_to_message_id }) {
+  return inst.client.sendMedia(
+    clean({
+      number: toChatId(chat_id),
+      type,
+      file,
+      mimetype,
+      text: caption,
+      caption,
+      docName: file_name,
+      replyid: reply_to_message_id,
+    }),
+  );
+}
+
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.3.0' },
     {
@@ -987,8 +1003,12 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       {
         title: 'Enviar imagem, vídeo, áudio ou documento',
         description:
-          'Envia um arquivo a partir de um link público (https) ou em base64. Tipos: image, video, audio, ptt (áudio de voz), document, sticker. ' +
-          'Mostre ao usuário o destino, o arquivo e a legenda e só envie depois do ok dele.',
+          'Envia um arquivo a partir de um link público (https), em base64, ou por link de upload. Tipos: image, video, audio, ptt (áudio de voz), document, sticker. ' +
+          'Arquivo que está no computador ou na sessão (vídeo, PDF, planilha; até ~100 MB), sem link público: chame SEM file_url e SEM file_base64, ' +
+          'já com chat_id, instance, type (use "document" para mandar sem perder qualidade), file_name e caption. ' +
+          'A resposta traz um link de upload (30 min, uso único) com o destino gravado nele e o comando curl; rode o curl com o caminho do arquivo ' +
+          'e o envio acontece na hora (a resposta do curl confirma o envio). O arquivo não passa pela conversa. ' +
+          'Mostre ao usuário o destino, o arquivo e a legenda e só envie (ou peça o link) depois do ok dele.',
         inputSchema: {
           chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
           type: z.enum(['image', 'video', 'audio', 'ptt', 'document', 'sticker']),
@@ -1007,7 +1027,24 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         annotations: WRITE,
       },
       wrap(async ({ chat_id, type, file_url, file_base64, mime_type, caption, file_name, reply_to_message_id, instance }) => {
-        if (!file_url === !file_base64) throw new Error('Informe file_url ou file_base64 (um dos dois).');
+        if (file_url && file_base64) throw new Error('Informe file_url ou file_base64 (um dos dois), ou nenhum para receber um link de upload.');
+        if (!file_url && !file_base64) {
+          if (!fileUpload) throw new Error('Envio por link de upload indisponível neste servidor.');
+          const inst = await registry.get(instance);
+          const { url: uploadUrl, expiresInMinutes, maxMb } = fileUpload.link({ instance: inst.name, chat_id, type, caption, file_name, reply_to_message_id });
+          const name = file_name || 'ARQUIVO.pdf';
+          return {
+            uploadUrl,
+            expiresInMinutes,
+            maxMb,
+            instance: inst.name,
+            chat: toChatId(chat_id),
+            type,
+            howTo: 'Mande o arquivo com POST nesse link (uso único). O envio para o WhatsApp acontece na hora e a resposta do curl confirma (sent, id).',
+            curl: `curl -sS -F file=@"CAMINHO/DO/${name}" "${uploadUrl}"`,
+            curlRaw: `curl -sS --data-binary @"CAMINHO/DO/${name}" "${uploadUrl}?name=${encodeURIComponent(name)}"`,
+          };
+        }
         let file = file_url;
         if (file_base64) {
           const b64 = file_base64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
@@ -1015,18 +1052,15 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           file = `data:${mime};base64,${b64}`;
         }
         const inst = await registry.get(instance);
-        const r = await inst.client.sendMedia(
-          clean({
-            number: toChatId(chat_id),
-            type,
-            file,
-            mimetype: file_base64 ? file.slice(5, file.indexOf(';')) : undefined,
-            text: caption,
-            caption,
-            docName: file_name,
-            replyid: reply_to_message_id,
-          }),
-        );
+        const r = await sendMediaVia(inst, {
+          chat_id,
+          type,
+          file,
+          mimetype: file_base64 ? file.slice(5, file.indexOf(';')) : undefined,
+          caption,
+          file_name,
+          reply_to_message_id,
+        });
         return sent(inst, r);
       }),
     );
