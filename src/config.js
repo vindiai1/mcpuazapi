@@ -22,8 +22,8 @@ export function loadConfig() {
     throw new Error('AUTH_SECRET precisa ter pelo menos 32 caracteres (use um valor aleatório).');
   }
   const loginPassword = required('LOGIN_PASSWORD');
-  if (loginPassword.length < 12) {
-    throw new Error('LOGIN_PASSWORD precisa ter pelo menos 12 caracteres.');
+  if (loginPassword.length < 8) {
+    throw new Error('LOGIN_PASSWORD precisa ter pelo menos 8 caracteres.');
   }
 
   if (!optional('UAZAPI_ADMIN_TOKEN', '') && !optional('UAZAPI_TOKEN', '')) {

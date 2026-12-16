@@ -134,7 +134,7 @@ O link `/connect/<token>` é assinado, vale só para aquela instância e expira 
 | `UAZAPI_ADMIN_TOKEN` | sim* | Admin token do servidor: o MCP lista as instâncias e usa o token de cada uma |
 | `UAZAPI_INSTANCES` | não | Nomes das instâncias liberadas, separados por vírgula (vazio = todas) |
 | `UAZAPI_TOKEN` | sim* | Alternativa: token de uma única instância |
-| `LOGIN_PASSWORD` | sim | Senha da tela de login (mín. 12 caracteres) |
+| `LOGIN_PASSWORD` | sim | Senha da tela de login (mín. 8 caracteres) |
 | `AUTH_SECRET` | sim | Segredo aleatório, mín. 32 caracteres |
 | `PUBLIC_URL` | não | URL pública; na Railway usa `RAILWAY_PUBLIC_DOMAIN` automaticamente |
 | `ALLOW_SEND` | não | `false` para somente leitura |
