@@ -2,7 +2,8 @@
 // 1) liga para a pessoa e desliga assim que ela atende;
 // 2) logo que atendeu, responde citando a mensagem que espera resposta, com um lembrete curto;
 // 3) se não atendeu, espera a ligação cair, espera um pouco e tenta de novo (padrão: 3 tentativas);
-// 4) se depois das tentativas ela não respondeu, manda a mensagem final citando a mesma mensagem;
+// 4) depois do último toque sem atender, espera mais alguns minutos (padrão 5) e, se ela ainda não respondeu,
+//    manda a mensagem final citando a mesma mensagem;
 // para na hora em que a pessoa responder na conversa.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -21,6 +22,8 @@ export function createNudges({ dataDir, registry, calls, timing = {} }) {
   const answerGraceMs = timing.answerGraceMs ?? 20_000; // tempo extra além do toque para os eventos chegarem
   const pollMs = timing.pollMs ?? 1000;
   const intervalScale = timing.intervalScale ?? 1; // só nos testes
+  const replyCheckMs = timing.replyCheckMs ?? 20_000; // de quanto em quanto tempo olha se a pessoa respondeu durante as esperas
+  const ACTIVE = ['calling', 'waiting', 'waiting_final', 'starting'];
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, 'nudges.json');
   let items = [];
@@ -81,6 +84,19 @@ export function createNudges({ dataDir, registry, calls, timing = {} }) {
     return ctl.cancel ? 'cancelled' : 'no_answer';
   }
 
+  // Espera até `untilMs`, olhando de tempos em tempos se a pessoa respondeu. Devolve true se respondeu.
+  async function waitOrReply(inst, n, ctl, untilMs) {
+    let nextCheck = Date.now() + replyCheckMs * intervalScale;
+    while (Date.now() < untilMs && !ctl.cancel) {
+      await sleep(Math.max(1, Math.min(pollMs * 5, untilMs - Date.now(), nextCheck - Date.now())));
+      if (Date.now() >= nextCheck) {
+        nextCheck = Date.now() + replyCheckMs * intervalScale;
+        if (await replied(inst, n)) return true;
+      }
+    }
+    return false;
+  }
+
   async function run(n) {
     if (running.has(n.id)) return;
     const ctl = { cancel: false };
@@ -113,14 +129,37 @@ export function createNudges({ dataDir, registry, calls, timing = {} }) {
           n.nextAttemptAt = new Date(Date.now() + n.intervalSeconds * 1000 * intervalScale).toISOString();
           save();
           const until = Date.now() + n.intervalSeconds * 1000 * intervalScale;
-          while (Date.now() < until && !ctl.cancel) await sleep(Math.min(pollMs * 5, until - Date.now()));
+          const answered = await waitOrReply(inst, n, ctl, until);
           n.nextAttemptAt = undefined;
+          if (answered) {
+            n.status = 'replied';
+            log(n, 'a pessoa respondeu; parei os toques');
+            return;
+          }
         }
       }
       if (ctl.cancel) {
         n.status = 'cancelled';
         log(n, 'cancelado');
         return;
+      }
+      if (n.finalText) {
+        // Depois do último toque, dá mais um tempo para a pessoa responder antes da mensagem final.
+        const waitSec = n.finalWaitSeconds ?? 300;
+        if (!n.finalAt) n.finalAt = new Date(Date.now() + waitSec * 1000 * intervalScale).toISOString();
+        n.status = 'waiting_final';
+        save();
+        log(n, `${n.attempts} toques sem atender: espero até ${n.finalAt} antes da mensagem final`);
+        if (await waitOrReply(inst, n, ctl, Date.parse(n.finalAt))) {
+          n.status = 'replied';
+          log(n, 'a pessoa respondeu; não mandei a mensagem final');
+          return;
+        }
+        if (ctl.cancel) {
+          n.status = 'cancelled';
+          log(n, 'cancelado');
+          return;
+        }
       }
       if (await replied(inst, n)) {
         n.status = 'replied';
@@ -145,10 +184,10 @@ export function createNudges({ dataDir, registry, calls, timing = {} }) {
     }
   }
 
-  function start({ instance, chatId, callNumber, messageId, reminderText, finalText, attempts, intervalSeconds, ringSeconds }) {
+  function start({ instance, chatId, callNumber, messageId, reminderText, finalText, attempts, intervalSeconds, ringSeconds, finalWaitSeconds }) {
     // Um toque por pessoa/conversa de cada vez: o novo substitui o anterior.
     for (const old of items) {
-      if (old.instance === instance && old.chatId === chatId && ['calling', 'waiting', 'starting'].includes(old.status)) cancel(old.id, 'substituído por um toque novo');
+      if (old.instance === instance && old.chatId === chatId && ACTIVE.includes(old.status)) cancel(old.id, 'substituído por um toque novo');
     }
     const n = {
       id: crypto.randomBytes(4).toString('hex'),
@@ -163,6 +202,7 @@ export function createNudges({ dataDir, registry, calls, timing = {} }) {
       attempts,
       intervalSeconds,
       ringSeconds,
+      finalWaitSeconds: finalWaitSeconds ?? 300,
       attemptsDone: 0,
       callIds: [],
       log: [],
@@ -178,7 +218,7 @@ export function createNudges({ dataDir, registry, calls, timing = {} }) {
     if (!n) return null;
     const ctl = running.get(id);
     if (ctl) ctl.cancel = true;
-    if (['calling', 'waiting', 'starting'].includes(n.status)) {
+    if (ACTIVE.includes(n.status)) {
       n.status = 'cancelled';
       n.note = reason;
       save();
@@ -189,7 +229,7 @@ export function createNudges({ dataDir, registry, calls, timing = {} }) {
   // Depois de reiniciar o servidor, retoma os toques que estavam no meio.
   function resume() {
     for (const n of items) {
-      if (['calling', 'waiting', 'starting'].includes(n.status)) {
+      if (ACTIVE.includes(n.status)) {
         if (Date.now() - Date.parse(n.createdAt) > 2 * 60 * 60 * 1000) {
           n.status = 'expired';
           continue;
@@ -203,7 +243,7 @@ export function createNudges({ dataDir, registry, calls, timing = {} }) {
 
   const get = (id) => items.find((i) => i.id === id) || null;
   const list = ({ active = false, limit = 20 } = {}) =>
-    (active ? items.filter((i) => ['calling', 'waiting', 'starting'].includes(i.status)) : items).slice(-limit).reverse();
+    (active ? items.filter((i) => ACTIVE.includes(i.status)) : items).slice(-limit).reverse();
 
   return { start, cancel, get, list, resume };
 }

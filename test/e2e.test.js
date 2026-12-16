@@ -1077,6 +1077,8 @@ test('dar um toque (nudge): atendeu -> lembrete; sem resposta -> 3 toques e mens
     assert.ok(await until(() => makes().length === 1 + k), `toque ${k}`);
     await ev('CallLog', { callID: `M${k}`, callResult: 4, isIncoming: false, duration: 0 });
   }
+  assert.ok(await until(async () => (await call('list_nudges', { id: n2.id })).status === 'waiting_final'), 'espera antes da mensagem final');
+  assert.equal(texts().length, 1, 'a final não sai logo depois do 3º toque');
   assert.ok(await until(async () => (await call('list_nudges', { id: n2.id })).status === 'final_sent'), 'mensagem final');
   assert.equal(makes().length, 4, 'só 3 toques');
   assert.deepEqual([texts().at(-1).body.text, texts().at(-1).body.replyid], ['preciso muito que você veja isso', 'PEND1']);
@@ -1093,12 +1095,25 @@ test('dar um toque (nudge): atendeu -> lembrete; sem resposta -> 3 toques e mens
   assert.equal(texts().length, textsBefore, 'nada mandado');
   nudgeChat.length = 0;
 
+  // 3b) 3 toques sem atender e a pessoa responde durante a espera final: não manda a mensagem final
+  const before3b = texts().length;
+  const n5 = await call('nudge', { ...base, attempts: 3, final_wait_minutes: 10 });
+  for (let k = 1; k <= 3; k++) {
+    assert.ok(await until(() => makes().length === 5 + k), `toque ${k} (3b)`);
+    await ev('CallLog', { callID: `W${k}`, callResult: 4, isIncoming: false, duration: 0 });
+  }
+  assert.ok(await until(async () => (await call('list_nudges', { id: n5.id })).status === 'waiting_final'));
+  nudgeChat.push({ messageid: 'RESP2', chatid: jid, fromMe: false, text: 'oi, vi', messageTimestamp: Date.now() + 1000 });
+  assert.ok(await until(async () => (await call('list_nudges', { id: n5.id })).status === 'replied'), 'parou ao responder na espera final');
+  assert.equal(texts().length, before3b, 'sem mensagem final');
+  nudgeChat.length = 0;
+
   // 4) cancelar no meio
   const n4 = await call('nudge', { ...base, attempts: 3, interval_minutes: 30 });
-  assert.ok(await until(() => makes().length === 6));
+  assert.ok(await until(() => makes().length === 9));
   assert.equal((await call('cancel_nudge', { id: n4.id })).status, 'cancelled');
   await ev('CallLog', { callID: 'X1', callResult: 4, isIncoming: false, duration: 0 });
   await sleep(1500);
-  assert.equal(makes().length, 6);
+  assert.equal(makes().length, 9);
   assert.equal((await call('list_nudges', { active_only: true })).count, 0);
 });

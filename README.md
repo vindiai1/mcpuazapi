@@ -113,7 +113,7 @@ O link `/connect/<token>` é assinado, vale só para aquela instância e expira 
 - `reject_call`: recusa uma ligação recebida.
 - `nudge` ("dar um toque"), roda sozinho no servidor: liga, desliga quando atendem e responde citando a
   mensagem pendente com um lembrete; se não atender, espera, liga de novo (padrão 3 vezes, 2 min entre elas)
-  e no fim manda uma mensagem final citando a mesma mensagem. Para se a pessoa responder. `list_nudges`
+  e, depois do último toque sem atender, espera mais 5 min (`final_wait_minutes`) antes da mensagem final citando a mesma mensagem. Para se a pessoa responder. `list_nudges`
   acompanha e `cancel_nudge` para. Estado em `DATA_DIR/nudges.json` (retoma depois de reiniciar).
 
 ## Segurança

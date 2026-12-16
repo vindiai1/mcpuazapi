@@ -1664,6 +1664,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         attempts: `${n.attemptsDone}/${n.attempts}`,
         intervalSeconds: n.intervalSeconds,
         nextAttemptAt: n.nextAttemptAt ? fmtTime(Date.parse(n.nextAttemptAt)) : undefined,
+        finalWaitMinutes: n.finalText ? (n.finalWaitSeconds ?? 300) / 60 : undefined,
+        finalAt: n.finalAt && n.status === 'waiting_final' ? fmtTime(Date.parse(n.finalAt)) : undefined,
         reminderText: n.reminderText,
         finalText: n.finalText,
         reminderSentId: n.reminderMessageId,
@@ -1687,8 +1689,9 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           'ou a pessoa está demorando a responder). Roda sozinho no servidor, sem precisar acompanhar: ' +
           '1) liga para a pessoa (só toque, sem voz) e DESLIGA assim que ela atende; 2) logo que ela atende, responde CITANDO message_id com reminder_text ' +
           '(lembrete curto, ex.: "olha aqui 👆"), para ela entender que a ligação era sobre aquilo; 3) se não atender, espera a ligação cair, espera ' +
-          'interval_minutes e liga de novo, até attempts tentativas (padrão 3); 4) se no fim ela não respondeu, manda final_text citando a mesma mensagem. ' +
-          'Para sozinho se a pessoa responder na conversa. ANTES de chamar: mostre ao usuário quem vai receber as ligações, de qual instância, ' +
+          'interval_minutes e liga de novo, até attempts tentativas (padrão 3); se atender em qualquer toque, não liga mais; 4) depois do último toque sem atender, ' +
+          'espera final_wait_minutes (padrão 5) e, se ela ainda não respondeu, manda final_text citando a mesma mensagem. ' +
+          'Para sozinho se a pessoa responder na conversa (confere também durante as esperas). ANTES de chamar: mostre ao usuário quem vai receber as ligações, de qual instância, ' +
           'o lembrete e a mensagem final (escritos no jeito daquele número, veja get_style) e só chame depois do ok explícito dele; esse ok vale para a sequência toda. ' +
           'Acompanhe com list_nudges; cancel_nudge para no meio.',
         inputSchema: {
@@ -1701,10 +1704,11 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           attempts: z.number().int().min(1).max(5).default(3).describe('Quantas ligações no máximo'),
           interval_minutes: z.number().min(0.5).max(30).default(2).describe('Espera entre uma ligação que não foi atendida e a próxima'),
           ring_seconds: z.number().int().min(10).max(60).default(30).describe('Quanto tempo cada ligação toca antes de cair'),
+          final_wait_minutes: z.number().min(0).max(60).default(5).describe('Depois do último toque sem atender, quanto esperar antes da mensagem final'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
-      wrap(async ({ chat_id, message_id, instance, call_number, reminder_text, final_text, attempts, interval_minutes, ring_seconds }) => {
+      wrap(async ({ chat_id, message_id, instance, call_number, reminder_text, final_text, attempts, interval_minutes, ring_seconds, final_wait_minutes }) => {
         const inst = await registry.get(instance);
         const chatId = toChatId(chat_id);
         const isGroup = chatId.endsWith('@g.us');
@@ -1720,6 +1724,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           attempts,
           intervalSeconds: Math.round(interval_minutes * 60),
           ringSeconds: ring_seconds,
+          finalWaitSeconds: Math.round(final_wait_minutes * 60),
         });
         return { started: true, ...fmtNudge(n), next: `Rodando no servidor. Veja com list_nudges (id "${n.id}").` };
       }),
