@@ -213,6 +213,7 @@ export function createInstanceAdmin({ config, registry, alerts }) {
       lastError = err.message;
       return;
     }
+    if (!lastCheck) console.log(`[instâncias] servidor tem ${list.length} instância(s): ${list.map((i) => `"${i.name}"=${i.status}`).join(', ')}`);
     lastCheck = new Date(now).toISOString();
     for (const i of list) {
       const name = i.name || i.id;
@@ -227,9 +228,14 @@ export function createInstanceAdmin({ config, registry, alerts }) {
         continue;
       }
       if (!prev.wasConnected) {
-        // Nunca vimos conectada: instância nova ou já caída antes de vigiar. Só registra.
-        if (!prev.seenAt) watchState.set(name, { ...prev, seenAt: new Date(now).toISOString(), status: i.status });
-        continue;
+        // Nunca vimos conectada. Se a uazapi mostra que já esteve conectada antes (lastDisconnect ou número),
+        // é uma queda de antes do vigia: alerta também. Instância nova (nunca conectada) só é registrada.
+        const hadSession = Boolean(i.lastDisconnect || (i.owner && /^\d+$/.test(String(i.owner))));
+        if (!hadSession || prev.seenAt) {
+          if (!prev.seenAt) watchState.set(name, { ...prev, seenAt: new Date(now).toISOString(), status: i.status });
+          continue;
+        }
+        prev.wasConnected = true;
       }
       if (prev.down) continue; // já alertado
       const since = prev.offSince ? Date.parse(prev.offSince) : now;
