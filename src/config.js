@@ -85,5 +85,11 @@ export function loadConfig() {
     allowSend: optional('ALLOW_SEND', 'true').toLowerCase() !== 'false',
     // Tamanho máximo (MB) de um arquivo mandado pelo link de upload do send_media.
     maxUploadMb: Number(optional('MAX_UPLOAD_MB', '100')),
+    // Vigia de quedas das instâncias (precisa do admin token). "off" desliga.
+    instanceWatch: optional('INSTANCE_WATCH', 'on'),
+    instanceWatchSeconds: Number(optional('INSTANCE_WATCH_SECONDS', '60')),
+    instanceWatchGraceSeconds: Number(optional('INSTANCE_WATCH_GRACE_SECONDS', '120')),
+    // Aviso por WhatsApp quando uma instância cai: "instância que manda|número que recebe" (opcional).
+    instanceAlertNotify: optional('INSTANCE_ALERT_NOTIFY', ''),
   };
 }

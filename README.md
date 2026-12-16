@@ -84,6 +84,22 @@ maiúsculas e acentos são ignorados. Ex.:
 
 As sugestões ficam em `DATA_DIR/suggestions.json` (na Railway, um volume em `/data`).
 
+## Gestão de instâncias (admin)
+
+Com `UAZAPI_ADMIN_TOKEN`, o MCP gerencia todas as instâncias do servidor uazapi (inclusive as que não estão em `UAZAPI_INSTANCES`):
+
+| Ferramenta | O que faz |
+|---|---|
+| `list_instances` | Todas as instâncias, com status, número, perfil e última desconexão; também o estado do vigia de quedas |
+| `connect_instance` | Conecta/reconecta: devolve `connectUrl` (página com QR Code que se renova sozinho e opção de código de pareamento), `qrImageUrl` (QR em PNG) e a imagem do QR. Com `phone`, devolve o código de pareamento |
+| `create_instance` | Cria uma instância nova e devolve o link do QR Code |
+| `disconnect_instance` | Logout (a instância continua existindo). Só com confirmação do usuário |
+| `delete_instance` | Remove para sempre. Exige `confirm_name` com o nome exato e confirmação do usuário |
+
+O link `/connect/<token>` é assinado, vale só para aquela instância e expira (padrão 60 min; 24 h nos alertas). Os tokens nunca saem do servidor.
+
+**Vigia de quedas:** a cada `INSTANCE_WATCH_SECONDS` (60) o servidor lê `/instance/all`. Se uma instância que estava conectada fica desconectada por mais de `INSTANCE_WATCH_GRACE_SECONDS` (120), abre um alerta em `list_alerts` (`instancia_desconectada`) com o link do QR Code; quando ela reconecta, o alerta fecha sozinho. Opcional: `INSTANCE_ALERT_NOTIFY="denis vindi|5562999999999"` manda o aviso com o link por WhatsApp (pela instância indicada, para o número indicado). `INSTANCE_WATCH=off` desliga.
+
 ## Segurança
 
 - **Nenhum segredo fica no código.** Tudo vem de variáveis de ambiente (veja `.env.example`).

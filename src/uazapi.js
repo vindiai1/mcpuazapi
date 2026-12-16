@@ -79,6 +79,8 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000, minGapM
   }
 
   return {
+    // Chamada genérica (usada pela gestão de instâncias: connect, disconnect, delete).
+    request,
     status: () => request('GET', '/instance/status'),
 
     // Lista paginada (recomendada). Se a versão do servidor não tiver o POST, usa o GET legado.

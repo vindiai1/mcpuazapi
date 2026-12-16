@@ -155,6 +155,35 @@ export function createAlerts(dataDir) {
       f.set(d);
       return alert;
     },
+    // Alerta do próprio sistema (ex.: instância desconectada). Um só aberto por "key".
+    addSystem({ key, kind, instance, chatName, text, reason, ...extra }) {
+      const d = f.get();
+      if (key && d.alerts.some((a) => a.status === 'open' && a.key === key)) return null;
+      const alert = {
+        id: crypto.randomBytes(4).toString('hex'),
+        status: 'open',
+        createdAt: new Date().toISOString(),
+        key,
+        kinds: kind ? [kind] : [],
+        instance,
+        chatName,
+        excerpt: String(text || '').slice(0, 800),
+        source: 'sistema',
+        reason,
+        ...extra,
+      };
+      d.alerts.push(alert);
+      f.set(d);
+      return alert;
+    },
+    // Encerra o alerta aberto com essa "key" (ex.: a instância reconectou).
+    closeByKey(key, note) {
+      const d = f.get();
+      const open = d.alerts.filter((a) => a.status === 'open' && a.key === key);
+      for (const a of open) Object.assign(a, { status: 'dismissed', decidedAt: new Date().toISOString(), note });
+      if (open.length) f.set(d);
+      return open.length;
+    },
     list({ status = 'open', limit = 30 } = {}) {
       const all = f.get().alerts;
       return (status === 'all' ? all : all.filter((a) => a.status === status)).slice(-limit).reverse();

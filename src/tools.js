@@ -157,7 +157,7 @@ export function sendMediaVia(inst, { chat_id, type, file, mimetype, caption, fil
   );
 }
 
-export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits }) {
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits, instanceAdmin }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.3.0' },
     {
@@ -171,7 +171,10 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         'e só chame approve_reply depois que ele aprovar explicitamente ("ok") ou ditar um texto editado; "não" = discard_reply. ' +
         'Antes das sugestões, veja list_alerts: alertas de dados de pagamento novos/diferentes (possível golpe) devem ser mostrados primeiro, ' +
         'com destaque; nunca confirme nem repita esses dados numa resposta. ' +
-        'A base de conhecimento (list_knowledge / save_knowledge) guarda informações de cada cliente/sistema usadas nas sugestões.',
+        'A base de conhecimento (list_knowledge / save_knowledge) guarda informações de cada cliente/sistema usadas nas sugestões. ' +
+        'Gestão de instâncias (admin): list_instances mostra todas as instâncias do servidor uazapi; connect_instance gera o link do QR Code ' +
+        '(ou código de pareamento) para conectar/reconectar; create_instance cria; disconnect_instance desconecta e delete_instance remove — ' +
+        'estas duas só depois de o usuário confirmar explicitamente. Quando uma instância cai, list_alerts traz o alerta com o link do QR Code.',
     },
   );
 
@@ -664,10 +667,12 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       server.registerTool(
         'list_alerts',
         {
-          title: 'Alertas de pagamento',
+          title: 'Alertas (pagamento, repasse e WhatsApp desconectado)',
           description:
             'Lista alertas: dados de pagamento novos ou diferentes (chave PIX, conta, carteira, alias) recebidos nas conversas monitoradas — possível golpe — ' +
             'e repasses esquecidos (uma transferência/comprovante que Denis mandou num grupo e faltou mandar nos outros do mesmo conjunto). ' +
+            'Também avisa quando uma instância (número) que estava conectada cai (kinds: instancia_desconectada): o alerta traz connectUrl (página com o QR Code ' +
+            'que se renova sozinho e opção de código de pareamento) e qrImageUrl (o QR em PNG); ele se encerra sozinho quando a instância reconecta. ' +
             'Mostre-os ao usuário com destaque, antes das sugestões. Nunca confirme os dados por mensagem: o certo é confirmar por ligação ou canal conhecido.',
           inputSchema: {
             status: z.enum(['open', 'dismissed', 'all']).default('open'),
@@ -692,6 +697,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
               kinds: a.kinds?.length ? a.kinds : undefined,
               reason: a.reason || undefined,
               message: a.excerpt,
+              connectUrl: a.status === 'open' ? a.connectUrl : undefined,
+              qrImageUrl: a.status === 'open' ? a.qrImageUrl : undefined,
               note: a.note,
             }),
           );
@@ -1341,6 +1348,134 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         const inst = await registry.get(instance);
         await inst.client.markRead(message_ids);
         return { instance: inst.name, markedAsRead: message_ids.length };
+      }),
+    );
+  }
+
+  if (instanceAdmin?.enabled) {
+    server.registerTool(
+      'list_instances',
+      {
+        title: 'Todas as instâncias do servidor uazapi',
+        description:
+          'Lista TODAS as instâncias (números) do servidor uazapi, inclusive as que não são usadas nas ferramentas de mensagem, com status ' +
+          '(connected, connecting, disconnected), número, nome do perfil e última desconexão. Com "instance", mostra só ela (status ao vivo). ' +
+          'Também mostra o vigia de quedas (watch).',
+        inputSchema: { instance: z.string().optional().describe('Nome (ou parte do nome) de uma instância para ver só ela') },
+        annotations: READ,
+      },
+      wrap(async ({ instance }) => {
+        if (instance) {
+          const inst = await instanceAdmin.find(instance);
+          const live = await instanceAdmin.status(inst).catch((err) => ({ error: err.message }));
+          return clean({ ...instanceAdmin.summary(inst), status: live.status || inst.status, connected: live.connected ?? inst.status === 'connected', number: live.number || instanceAdmin.summary(inst).number, error: live.error });
+        }
+        const list = await instanceAdmin.listRaw();
+        return { count: list.length, instances: list.map((i) => clean(instanceAdmin.summary(i))), watch: clean(instanceAdmin.watchStatus()) };
+      }),
+    );
+
+    server.registerTool(
+      'connect_instance',
+      {
+        title: 'Conectar/reconectar instância (QR Code ou código)',
+        description:
+          'Gera a conexão de uma instância ao WhatsApp. Sem "phone": QR Code. Devolve connectUrl, uma página que mostra o QR Code e se renova sozinha ' +
+          '(abra num computador e escaneie com o celular da conta em WhatsApp > Aparelhos conectados > Conectar aparelho), e qrImageUrl (o QR atual em PNG, ' +
+          'para mandar como imagem). Com "phone" (DDI+DDD+número da conta que vai conectar): devolve um código de pareamento de 8 caracteres para digitar ' +
+          'no celular (Conectar aparelho > Conectar com número de telefone). Se a instância já estiver conectada, só avisa. O link vale link_minutes (padrão 60).',
+        inputSchema: {
+          instance: z.string().describe('Nome (ou parte do nome) da instância, veja list_instances'),
+          phone: z.string().optional().describe('Número da conta do WhatsApp que vai conectar, com DDI (ex.: 5562999999999), para usar código de pareamento'),
+          link_minutes: z.number().int().min(5).max(1440).default(60).describe('Validade do link da página do QR Code, em minutos'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async ({ instance, phone, link_minutes }) => {
+        try {
+          const inst = await instanceAdmin.find(instance);
+          const before = await instanceAdmin.status(inst);
+          if (before.connected) return ok(clean({ instance: inst.name, alreadyConnected: true, status: 'connected', profileName: before.profileName, number: before.number }));
+          const s = await instanceAdmin.startConnect(inst, phone);
+          const link = instanceAdmin.connectLink(inst.name, link_minutes);
+          const data = clean({
+            instance: inst.name,
+            status: s.status,
+            connected: s.connected || undefined,
+            paircode: phone ? s.paircode || 'a uazapi não devolveu código; tente de novo ou use o QR Code' : undefined,
+            connectUrl: link.connectUrl,
+            qrImageUrl: phone ? undefined : link.qrImageUrl,
+            linkExpiresInMinutes: link.expiresInMinutes,
+            howTo: phone
+              ? 'No celular da conta: WhatsApp > Aparelhos conectados > Conectar aparelho > Conectar com número de telefone, e digite o código.'
+              : 'Abra connectUrl num computador (ou outra tela) e escaneie com o celular da conta: WhatsApp > Aparelhos conectados > Conectar aparelho. O QR se renova sozinho na página.',
+            note: 'O QR Code expira em cerca de 1 minuto; a página gera outro sozinha. Confira depois com list_instances.',
+          });
+          const content = [{ type: 'text', text: JSON.stringify(data, null, 2) }];
+          if (!phone && s.qrcode) content.push({ type: 'image', data: s.qrcode.replace(/^data:image\/\w+;base64,/, ''), mimeType: 'image/png' });
+          return { content };
+        } catch (err) {
+          console.error('[tool] erro:', err?.message || err);
+          return fail(err);
+        }
+      },
+    );
+
+    server.registerTool(
+      'create_instance',
+      {
+        title: 'Criar instância',
+        description:
+          'Cria uma instância nova no servidor uazapi (um número novo a conectar) e devolve o link do QR Code para conectar. ' +
+          'Para ela aparecer nas ferramentas de mensagem, o nome precisa estar em UAZAPI_INSTANCES (ou essa variável vazia).',
+        inputSchema: {
+          name: z.string().min(2).max(60).describe('Nome da instância (ex.: "hellen vindi")'),
+          link_minutes: z.number().int().min(5).max(1440).default(60),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      wrap(async ({ name, link_minutes }) => {
+        const created = await instanceAdmin.create(name);
+        const link = instanceAdmin.connectLink(created.name, link_minutes);
+        return { created: true, ...created, connectUrl: link.connectUrl, qrImageUrl: link.qrImageUrl, linkExpiresInMinutes: link.expiresInMinutes };
+      }),
+    );
+
+    server.registerTool(
+      'disconnect_instance',
+      {
+        title: 'Desconectar instância (logout)',
+        description:
+          'Desconecta (faz logout) uma instância do WhatsApp. A instância continua existindo e pode ser conectada de novo com connect_instance, ' +
+          'mas para tudo nela até alguém escanear o QR Code de novo. Só chame depois que o usuário confirmar explicitamente.',
+        inputSchema: { instance: z.string().describe('Nome da instância') },
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      },
+      wrap(async ({ instance }) => {
+        const inst = await instanceAdmin.find(instance);
+        await instanceAdmin.disconnect(inst);
+        return { disconnected: true, instance: inst.name };
+      }),
+    );
+
+    server.registerTool(
+      'delete_instance',
+      {
+        title: 'Remover instância (permanente)',
+        description:
+          'REMOVE uma instância do servidor uazapi para sempre (desconecta e apaga; não dá para desfazer). Só chame depois que o usuário confirmar ' +
+          'explicitamente essa instância. "confirm_name" precisa ser o nome EXATO da instância (veja list_instances).',
+        inputSchema: {
+          instance: z.string().describe('Nome da instância'),
+          confirm_name: z.string().describe('Repita o nome exato da instância para confirmar'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      },
+      wrap(async ({ instance, confirm_name }) => {
+        const inst = await instanceAdmin.find(instance);
+        if (String(confirm_name).trim() !== inst.name) throw new Error(`Confirmação não bate: o nome exato é "${inst.name}". Nada foi removido.`);
+        await instanceAdmin.remove(inst);
+        return { deleted: true, instance: inst.name };
       }),
     );
   }

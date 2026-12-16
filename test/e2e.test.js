@@ -32,6 +32,10 @@ const ANA = '5511999999999@s.whatsapp.net';
 const calls = [];
 const outboxDownloads = [];
 const flaky = {};
+// Estado das instâncias na uazapi simulada (gestão de instâncias e vigia de quedas)
+const instState = { 'denis vindi': 'connected', 'denis paraguay': 'connected', outra: 'connected' };
+const adminCalls = [];
+const QR = `data:image/png;base64,${Buffer.from('PNG-FALSO-'.repeat(40)).toString('base64')}`;
 let mock, child, logs = '';
 
 before(async () => {
@@ -82,12 +86,41 @@ before(async () => {
       }
       if (req.url === '/instance/all') {
         if (req.headers.admintoken !== ADMIN_TOKEN) return res.writeHead(401).end('{"error":"bad admin token"}');
-        return json(Object.entries(TOKENS).map(([name, token]) => ({ name, token, status: 'connected', profileName: name.toUpperCase() })));
+        return json(Object.entries(TOKENS).map(([name, token]) => ({ name, token, status: instState[name] === 'connecting' ? 'connecting' : instState[name], profileName: name.toUpperCase(), lastDisconnectReason: instState[name] === 'disconnected' ? 'logged out' : '' })));
+      }
+      if (req.url === '/instance/init') {
+        adminCalls.push({ url: req.url, admintoken: req.headers.admintoken, body: JSON.parse(body) });
+        if (req.headers.admintoken !== ADMIN_TOKEN) return res.writeHead(401).end('{"error":"bad admin token"}');
+        const name = JSON.parse(body).name;
+        TOKENS[name] = crypto.randomUUID();
+        nameByToken[TOKENS[name]] = name;
+        instState[name] = 'disconnected';
+        return json({ response: 'Instance created', instance: { name, status: 'disconnected', token: TOKENS[name] }, token: TOKENS[name] });
       }
       const inst = nameByToken[req.headers.token];
       calls.push({ method: req.method, url: req.url, inst, admintoken: req.headers.admintoken, body: body ? JSON.parse(body) : null });
       if (!inst) return res.writeHead(401).end('{"error":"Invalid token."}');
-      if (req.url === '/instance/status') return json({ instance: { status: 'connected', name: inst, token: 'NAO-VAZAR' }, status: { connected: true, loggedIn: true } });
+      const stateOf = (n) => {
+        const st = instState[n];
+        const pairing = typeof st === 'object';
+        const status = pairing ? 'connecting' : st;
+        return { instance: { status, name: n, token: 'NAO-VAZAR', qrcode: status === 'connecting' && !pairing ? QR : '', paircode: pairing ? st.code : '', owner: status === 'connected' ? '5511900000000' : '' }, status: { connected: status === 'connected', loggedIn: status === 'connected' } };
+      };
+      if (req.url === '/instance/status') return json(stateOf(inst));
+      if (req.url === '/instance/connect') {
+        const phone = JSON.parse(body || '{}').phone;
+        instState[inst] = phone ? { code: 'ABCD-1234' } : 'connecting';
+        return json({ connected: false, ...stateOf(inst) });
+      }
+      if (req.url === '/instance/disconnect') {
+        instState[inst] = 'disconnected';
+        return json({ response: 'Disconnected' });
+      }
+      if (req.url === '/instance' && req.method === 'DELETE') {
+        delete TOKENS[inst];
+        delete instState[inst];
+        return json({ response: 'Instance Deleted' });
+      }
       if (req.url === '/group/list' && inst === 'denis paraguay' && JSON.parse(body || '{}').limit === 200) {
         return json({ groups: [
           { JID: 'R1@g.us', Name: 'Movimentação PY' }, { JID: 'R2@g.us', Name: 'Pagamentos Local' }, { JID: 'R3@g.us', Name: 'PAGAMENTOS' }, { JID: 'R4@g.us', Name: 'Clientes' },
@@ -201,6 +234,9 @@ before(async () => {
       OPENROUTER_API_KEY: 'chave-falsa-de-teste',
       OPENROUTER_MANAGEMENT_KEY: 'mgmt-falsa-de-teste',
       OPENROUTER_BASE_URL: `http://127.0.0.1:${mock.address().port}/openrouter`,
+      INSTANCE_WATCH_SECONDS: '1',
+      INSTANCE_WATCH_GRACE_SECONDS: '1',
+      INSTANCE_ALERT_NOTIFY: 'denis vindi|5511988887777',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -285,8 +321,8 @@ test('fluxo completo', async () => {
 
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['approve_reply', 'chat_details', 'check_numbers', 'delete_knowledge', 'delete_message', 'discard_reply', 'dismiss_alert', 'edit_message',
-      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'message_status', 'monitor_status', 'openrouter_credits', 'pin_message', 'react_to_message', 'read_messages', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'whatsapp_status']);
+  assert.deepEqual(names, ['approve_reply', 'chat_details', 'check_numbers', 'connect_instance', 'create_instance', 'delete_instance', 'delete_knowledge', 'delete_message', 'discard_reply', 'disconnect_instance', 'dismiss_alert', 'edit_message',
+      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'message_status', 'monitor_status', 'openrouter_credits', 'pin_message', 'react_to_message', 'read_messages', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'whatsapp_status']);
   globalThis.__token = token;
 
   const call = async (name, args) => {
@@ -817,4 +853,95 @@ test('send_media: link de upload manda arquivo local como documento', async () =
   const link3 = await call('send_media', { chat_id: '5511999999999', type: 'document', instance: 'vindi' });
   assert.equal((await fetch(link3.uploadUrl, { method: 'POST' })).status, 400);
   assert.equal((await fetch(`${BASE}/outbox/abc.def`)).status, 404);
+});
+
+test('gestão de instâncias: listar, QR Code, código, alerta de queda, criar, desconectar e remover', async () => {
+  const token = await oauthLogin();
+  const raw = (name, args) => rpc(token, 'tools/call', { name, arguments: args });
+  const call = async (name, args) => {
+    const r = await raw(name, args);
+    assert.ok(!r.isError, r.content?.[0]?.text);
+    return JSON.parse(r.content[0].text);
+  };
+  await sleep(6500); // primeira checagem do vigia (com todas conectadas)
+
+  const all = await call('list_instances', {});
+  assert.equal(all.count, 3);
+  const outra = all.instances.find((i) => i.name === 'outra');
+  assert.equal(outra.usedByMessagingTools, false, 'outra não é usada nas ferramentas de mensagem');
+  assert.equal(all.watch.enabled, true);
+  assert.ok(!JSON.stringify(all).includes(TOKENS.outra) && !JSON.stringify(all).includes(ADMIN_TOKEN), 'tokens nunca vazam');
+
+  // queda: outra cai -> alerta com link do QR + aviso por WhatsApp
+  const sendsBefore = calls.filter((c) => c.url === '/send/text').length;
+  instState.outra = 'disconnected';
+  let alert;
+  for (let n = 0; n < 20 && !alert; n++) {
+    await sleep(500);
+    alert = (await call('list_alerts', {})).alerts.find((a) => a.kinds?.includes('instancia_desconectada'));
+  }
+  assert.ok(alert, 'alerta de instância desconectada');
+  assert.equal(alert.instance, 'outra');
+  assert.match(alert.connectUrl, /\/connect\/[^/]+$/);
+  assert.match(alert.message, /logged out/);
+  await sleep(300);
+  const notice = calls.filter((c) => c.url === '/send/text').slice(sendsBefore);
+  assert.equal(notice.length, 1, 'um aviso só');
+  assert.deepEqual([notice[0].inst, notice[0].body.number], ['denis vindi', '5511988887777@s.whatsapp.net']);
+  assert.ok(notice[0].body.text.includes(alert.connectUrl));
+  await sleep(2500);
+  assert.equal((await call('list_alerts', {})).alerts.filter((a) => a.kinds?.includes('instancia_desconectada')).length, 1, 'não repete o alerta');
+
+  // QR Code pela ferramenta (com imagem) e pela página
+  const r = await raw('connect_instance', { instance: 'outr' });
+  assert.ok(!r.isError, r.content?.[0]?.text);
+  const qr = JSON.parse(r.content[0].text);
+  assert.equal(qr.instance, 'outra');
+  assert.equal(qr.status, 'connecting');
+  assert.equal(r.content[1].type, 'image');
+  assert.equal(r.content[1].mimeType, 'image/png');
+  const pageRes = await fetch(qr.connectUrl);
+  assert.equal(pageRes.status, 200);
+  assert.match(await pageRes.text(), /Aparelhos conectados/);
+  const st = await (await fetch(`${qr.connectUrl}/state`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"start":1}' })).json();
+  assert.equal(st.qrcode, QR);
+  const png = await fetch(qr.qrImageUrl);
+  assert.equal(png.headers.get('content-type'), 'image/png');
+  assert.equal(Buffer.from(await png.arrayBuffer()).toString(), 'PNG-FALSO-'.repeat(40));
+  assert.equal((await fetch(qr.connectUrl.replace(/.$/, (c) => (c === 'A' ? 'B' : 'A')))).status, 401, 'link adulterado');
+  assert.equal((await fetch(`${BASE}/connect/abc.def/state`, { method: 'POST' })).status, 401);
+
+  // código de pareamento
+  const pair = await call('connect_instance', { instance: 'outra', phone: '+55 62 99999-0000' });
+  assert.equal(pair.paircode, 'ABCD-1234');
+  assert.equal(calls.filter((c) => c.url === '/instance/connect').pop().body.phone, '5562999990000');
+
+  // reconectou -> alerta encerra sozinho; connect_instance só avisa
+  instState.outra = 'connected';
+  for (let n = 0; n < 20; n++) {
+    await sleep(500);
+    if (!(await call('list_alerts', {})).alerts.some((a) => a.kinds?.includes('instancia_desconectada'))) break;
+  }
+  assert.ok(!(await call('list_alerts', {})).alerts.some((a) => a.kinds?.includes('instancia_desconectada')), 'alerta encerrado ao reconectar');
+  assert.equal((await call('connect_instance', { instance: 'outra' })).alreadyConnected, true);
+  assert.equal((await fetch(qr.qrImageUrl)).status, 409);
+
+  // criar
+  const created = await call('create_instance', { name: 'hellen teste' });
+  assert.equal(created.name, 'hellen teste');
+  assert.match(created.connectUrl, /\/connect\//);
+  assert.equal(adminCalls.pop().admintoken, ADMIN_TOKEN);
+  assert.ok(!JSON.stringify(created).includes(TOKENS['hellen teste']));
+  assert.ok((await raw('create_instance', { name: 'Hellen Teste' })).isError, 'nome repetido');
+  assert.equal((await call('list_instances', { instance: 'hellen' })).status, 'disconnected');
+
+  // desconectar e remover (remover exige o nome exato)
+  assert.equal((await call('disconnect_instance', { instance: 'outra' })).disconnected, true);
+  assert.equal(instState.outra, 'disconnected');
+  const wrong = await raw('delete_instance', { instance: 'hellen', confirm_name: 'hellen' });
+  assert.ok(wrong.isError && /Nada foi removido/.test(wrong.content[0].text));
+  assert.ok(TOKENS['hellen teste'], 'não removeu');
+  assert.equal((await call('delete_instance', { instance: 'hellen', confirm_name: 'hellen teste' })).deleted, true);
+  assert.ok(!TOKENS['hellen teste']);
+  assert.equal((await call('list_instances', {})).count, 3);
 });
