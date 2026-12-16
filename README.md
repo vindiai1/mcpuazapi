@@ -100,6 +100,22 @@ O link `/connect/<token>` é assinado, vale só para aquela instância e expira 
 
 **Vigia de quedas:** a cada `INSTANCE_WATCH_SECONDS` (60) o servidor lê `/instance/all`. Se uma instância que estava conectada fica desconectada por mais de `INSTANCE_WATCH_GRACE_SECONDS` (120), abre um alerta em `list_alerts` (`instancia_desconectada`) com o link do QR Code; quando ela reconecta, o alerta fecha sozinho. Opcional: `INSTANCE_ALERT_NOTIFY="denis vindi|5562999999999"` manda o aviso com o link por WhatsApp (pela instância indicada, para o número indicado). `INSTANCE_WATCH=off` desliga.
 
+## Ligações e "dar um toque"
+
+- `make_call`: liga para um contato. Sem áudio é só um **toque** (o telefone toca, sem voz) e, por padrão,
+  desliga assim que a pessoa atende; se ninguém atender, cai sozinha em `ring_seconds` (padrão 30).
+  Com `audio_url` ou `audio_message_id` (um áudio do WhatsApp), o áudio toca quando a pessoa atende e a
+  ligação cai no fim do áudio. Cada ligação precisa do ok explícito do usuário.
+- `call_status` / `list_calls`: tocando, atendida (com duração), recusada, perdida, indisponível etc.
+  Vêm dos eventos `call` da uazapi (`Call` e `CallLog`), num webhook próprio por instância
+  (`/webhook/uazapi/<WEBHOOK_SECRET>/call`, só `events: ["call"]`, cadastrado ao subir sem mexer nos outros).
+  Histórico em `DATA_DIR/calls.json`. Os eventos não trazem áudio: não dá para ouvir nem gravar a conversa.
+- `reject_call`: recusa uma ligação recebida.
+- `nudge` ("dar um toque"), roda sozinho no servidor: liga, desliga quando atendem e responde citando a
+  mensagem pendente com um lembrete; se não atender, espera, liga de novo (padrão 3 vezes, 2 min entre elas)
+  e no fim manda uma mensagem final citando a mesma mensagem. Para se a pessoa responder. `list_nudges`
+  acompanha e `cancel_nudge` para. Estado em `DATA_DIR/nudges.json` (retoma depois de reiniciar).
+
 ## Segurança
 
 - **Nenhum segredo fica no código.** Tudo vem de variáveis de ambiente (veja `.env.example`).

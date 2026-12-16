@@ -147,6 +147,10 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000, minGapM
     // Salva um contato na agenda do número (o campo muda entre versões: manda os dois).
     addContact: ({ number, name }) => request('POST', '/contact/add', { body: { number, phone: number, name } }),
 
+    // Ligações: toca o telefone do contato (com fileUrl, toca o áudio quando atendem). Nunca se repete.
+    makeCall: (payload) => request('POST', '/call/make', { body: payload, timeoutMs: 60_000 }),
+    rejectCall: (payload) => request('POST', '/call/reject', { body: payload || {} }),
+
     getWebhooks: () => request('GET', '/webhook'),
     addWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'add', ...cfg } }),
     updateWebhook: (cfg) => request('POST', '/webhook', { body: { action: 'update', ...cfg } }),

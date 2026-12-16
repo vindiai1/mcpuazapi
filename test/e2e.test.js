@@ -32,6 +32,7 @@ const ANA = '5511999999999@s.whatsapp.net';
 const calls = [];
 const outboxDownloads = [];
 const flaky = {};
+const nudgeChat = []; // mensagens da conversa usada no teste do toque
 // Estado das instâncias na uazapi simulada (gestão de instâncias e vigia de quedas)
 const instState = { 'denis vindi': 'connected', 'denis paraguay': 'connected', outra: 'connected' };
 const adminCalls = [];
@@ -171,6 +172,7 @@ before(async () => {
           { messageid: 'T1', chatid: reqBody.chatid, senderName: 'Fornecedor', text: 'mudamos a conta, agora o pix é 7d2c9a10-1234-4abc-9def-0123456789ab', messageTimestamp: Date.now() - 30 * 1000, fromMe: false },
         ] });
       }
+      if (req.url === '/message/find' && reqBody.chatid === '595981666666@s.whatsapp.net') return json({ messages: nudgeChat.slice().reverse() });
       if (req.url === '/message/find' && reqBody.chatid === ANA) {
         return json({ messages: [{ messageid: 'P1', chatid: ANA, fromMe: true, text: 'Ana, te liguei e já resolvemos o orçamento', messageTimestamp: Date.now() - 5 * 60 * 1000 }] });
       }
@@ -207,6 +209,8 @@ before(async () => {
       }
       if (['/message/pin', '/contact/add'].includes(req.url)) return json({ status: 'ok' });
       if (req.url === '/group/updateParticipants') return json({ participants: reqBody.participants.map((p) => ({ jid: p, status: 200 })) });
+      if (req.url === '/call/make') return json({ response: 'Call request accepted locally, awaiting WhatsApp confirmation', confirmed: false, ...(reqBody.fileUrl ? { audio: { requested: true, playback: 'starts_when_call_is_ready' } } : {}) });
+      if (req.url === '/call/reject') return json({ response: 'Call rejected' });
       if (req.url === '/send/text') return json({ messageid: 'NEW1', chatid: body && JSON.parse(body).number, status: 'Pending' });
       res.writeHead(404).end('{"error":"not found"}');
     });
@@ -237,6 +241,7 @@ before(async () => {
       INSTANCE_WATCH_SECONDS: '1',
       INSTANCE_WATCH_GRACE_SECONDS: '1',
       INSTANCE_ALERT_NOTIFY: 'denis vindi|5511988887777',
+      NUDGE_TEST_FAST: 'true',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -321,8 +326,8 @@ test('fluxo completo', async () => {
 
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['approve_reply', 'chat_details', 'check_numbers', 'connect_instance', 'create_instance', 'delete_instance', 'delete_knowledge', 'delete_message', 'discard_reply', 'disconnect_instance', 'dismiss_alert', 'edit_message',
-      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_pending_replies', 'mark_as_read', 'message_status', 'monitor_status', 'openrouter_credits', 'pin_message', 'react_to_message', 'read_messages', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'whatsapp_status']);
+  assert.deepEqual(names, ['approve_reply', 'call_status', 'cancel_nudge', 'chat_details', 'check_numbers', 'connect_instance', 'create_instance', 'delete_instance', 'delete_knowledge', 'delete_message', 'discard_reply', 'disconnect_instance', 'dismiss_alert', 'edit_message',
+      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_calls', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_nudges', 'list_pending_replies', 'make_call', 'mark_as_read', 'message_status', 'monitor_status', 'nudge', 'openrouter_credits', 'pin_message', 'react_to_message', 'read_messages', 'reject_call', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'whatsapp_status']);
   globalThis.__token = token;
 
   const call = async (name, args) => {
@@ -944,4 +949,156 @@ test('gestão de instâncias: listar, QR Code, código, alerta de queda, criar, 
   assert.equal((await call('delete_instance', { instance: 'hellen', confirm_name: 'hellen teste' })).deleted, true);
   assert.ok(!TOKENS['hellen teste']);
   assert.equal((await call('list_instances', {})).count, 3);
+});
+
+test('ligações: toque que desliga ao atender, áudio, eventos e resultado', async () => {
+  const token = await oauthLogin();
+  const raw = (name, args) => rpc(token, 'tools/call', { name, arguments: args });
+  const call = async (name, args) => {
+    const r = await raw(name, args);
+    assert.ok(!r.isError, r.content?.[0]?.text);
+    return JSON.parse(r.content[0].text);
+  };
+  const callHook = (secret, payload) =>
+    fetch(`${BASE}/webhook/uazapi/${secret}/call`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  const tools = (await rpc(token, 'tools/list', {})).tools.map((t) => t.name);
+  for (const n of ['make_call', 'reject_call', 'call_status', 'list_calls']) assert.ok(tools.includes(n), n);
+
+  // webhook só de ligações, sem mexer nos outros
+  const callUrl = `${BASE}/webhook/uazapi/${WEBHOOK_SECRET}/call`;
+  for (let i = 0; i < 20 && !webhooks['denis paraguay'].some((w) => w.url === callUrl); i++) await sleep(100);
+  for (const n of ['denis vindi', 'denis paraguay']) {
+    const w = webhooks[n].find((x) => x.url === callUrl);
+    assert.ok(w, `webhook de ligações em ${n}`);
+    assert.deepEqual(w.events, ['call']);
+    assert.equal(w.excludeMessages, undefined);
+  }
+  assert.ok(webhooks['denis vindi'].some((w) => w.url === 'https://outro-sistema.example/hook'), 'webhook existente preservado');
+  assert.equal((await callHook('segredo-errado', {})).status, 404);
+
+  // toque: sem áudio, 30 s de limite, desliga ao atender
+  const made = await call('make_call', { number: '+55 62 98888-1111', instance: 'denis vindi' });
+  assert.equal(made.called, true);
+  assert.equal(made.status, 'requested');
+  assert.equal(made.hangUpOnAnswer, true);
+  const req = calls.filter((c) => c.url === '/call/make').pop();
+  assert.deepEqual(req.body, { number: '5562988881111', call_duration: 30 });
+  assert.equal(req.inst, 'denis vindi');
+
+  const peer = '5562988881111@s.whatsapp.net';
+  const base = { EventType: 'call', token: TOKENS['denis vindi'], fromMe: true, chatid: peer };
+  await callHook(WEBHOOK_SECRET, { ...base, type: 'Call', event: { From: '5511900000000@s.whatsapp.net', CallID: 'C1', Timestamp: new Date().toISOString(), Data: { Tag: 'offer' } }, callState: 'offered' });
+  await sleep(150);
+  assert.equal((await call('call_status', { id: made.id })).status, 'ringing');
+  const rejectsBefore = calls.filter((c) => c.url === '/call/reject').length;
+  await callHook(WEBHOOK_SECRET, { ...base, type: 'Call', event: { From: peer, CallID: 'C1', Timestamp: new Date().toISOString(), Data: { Tag: 'accept' } }, callState: 'accepted' });
+  await sleep(200);
+  const hang = calls.filter((c) => c.url === '/call/reject').slice(rejectsBefore);
+  assert.equal(hang.length, 1, 'desligou uma vez ao atender');
+  assert.deepEqual(hang[0].body, { number: '5562988881111', id: 'C1' });
+  let st = await call('call_status', { id: made.id });
+  assert.equal(st.answered, true);
+  assert.ok(st.hungUpAt);
+  await callHook(WEBHOOK_SECRET, { ...base, type: 'Call', event: { From: peer, CallID: 'C1', Timestamp: new Date().toISOString(), Data: { Tag: 'terminate' } }, callState: 'terminated' });
+  await callHook(WEBHOOK_SECRET, { ...base, type: 'CallLog', event: { callID: 'C1', callResult: 0, isIncoming: false, duration: 2, startTime: Math.floor(Date.now() / 1000) } });
+  await sleep(200);
+  st = await call('call_status', { number: '5562988881111' });
+  assert.deepEqual([st.status, st.final, st.talkSeconds, st.callId], ['answered', true, 2, 'C1']);
+  assert.equal(calls.filter((c) => c.url === '/call/reject').length, rejectsBefore + 1, 'não desliga de novo');
+
+  // com áudio: não desliga ao atender, sem limite; perdida (9º dígito diferente no evento)
+  const withAudio = await call('make_call', { number: '5562988882222', instance: 'denis vindi', audio_url: 'https://exemplo.com/aviso.mp3' });
+  assert.equal(withAudio.hangUpOnAnswer, undefined);
+  assert.deepEqual(calls.filter((c) => c.url === '/call/make').pop().body, { number: '5562988882222', fileUrl: 'https://exemplo.com/aviso.mp3' });
+  setTimeout(() => callHook(WEBHOOK_SECRET, { ...base, chatid: '556288882222@s.whatsapp.net', type: 'CallLog', event: { callID: 'C2', callResult: 4, isIncoming: false, duration: 0 } }), 800);
+  const waited = await call('call_status', { id: withAudio.id, wait_seconds: 5 });
+  assert.deepEqual([waited.status, waited.answered], ['missed', false]);
+
+  // ligação recebida (não pedida por aqui) e recusar
+  await callHook(WEBHOOK_SECRET, { EventType: 'call', token: TOKENS['denis paraguay'], type: 'Call', fromMe: false, chatid: ANA, sender_pn: ANA, event: { From: ANA, CallID: 'C3', Data: { Tag: 'offer' } }, callState: 'offered' });
+  await sleep(150);
+  const listed = await call('list_calls', { direction: 'incoming' });
+  assert.equal(listed.count, 1);
+  assert.deepEqual([listed.calls[0].from, listed.calls[0].instance, listed.calls[0].status], ['5511999999999', 'denis paraguay', 'ringing']);
+  assert.equal((await call('reject_call', { instance: 'denis paraguay', call_id: 'C3' })).rejected, true);
+  assert.equal((await call('list_calls', {})).count, 3);
+
+  // validações: grupo e número sem WhatsApp não ligam
+  const before = calls.filter((c) => c.url === '/call/make').length;
+  assert.ok((await raw('make_call', { number: '120363000000000001@g.us', instance: 'denis vindi' })).isError);
+  assert.equal(calls.filter((c) => c.url === '/call/make').length, before);
+  assert.ok(!JSON.stringify(await call('list_calls', {})).includes(TOKENS['denis vindi']), 'token nunca vaza');
+  assert.ok(fs.existsSync(path.join(DATA_DIR, 'calls.json')));
+});
+
+test('dar um toque (nudge): atendeu -> lembrete; sem resposta -> 3 toques e mensagem final; respondeu -> para', async () => {
+  const token = await oauthLogin();
+  const raw = (name, args) => rpc(token, 'tools/call', { name, arguments: args });
+  const call = async (name, args) => {
+    const r = await raw(name, args);
+    assert.ok(!r.isError, r.content?.[0]?.text);
+    return JSON.parse(r.content[0].text);
+  };
+  const PEER = '595981666666';
+  const jid = `${PEER}@s.whatsapp.net`;
+  const ev = (type, event, extra = {}) =>
+    fetch(`${BASE}/webhook/uazapi/${WEBHOOK_SECRET}/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ EventType: 'call', token: TOKENS['denis paraguay'], type, fromMe: true, chatid: jid, event, ...extra }),
+    });
+  const makes = () => calls.filter((c) => c.url === '/call/make' && c.body.number === PEER);
+  const texts = () => calls.filter((c) => c.url === '/send/text' && c.body.number === jid);
+  const until = async (fn, ms = 8000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await fn()) return true;
+    return false;
+  };
+  const base = { chat_id: PEER, message_id: 'PEND1', instance: 'denis paraguay', reminder_text: 'olha aqui 👆', final_text: 'preciso muito que você veja isso', ring_seconds: 10 };
+
+  assert.ok((await raw('nudge', { ...base, chat_id: '120363000000000002@g.us' })).isError, 'grupo exige call_number');
+
+  // 1) atende na primeira: desliga e manda o lembrete citando a mensagem
+  const n1 = await call('nudge', base);
+  assert.equal(n1.started, true);
+  assert.ok(await until(() => makes().length === 1));
+  assert.deepEqual(makes()[0].body, { number: PEER, call_duration: 10 });
+  await ev('Call', { From: jid, CallID: 'N1', Data: { Tag: 'offer' } }, { callState: 'offered' });
+  await ev('Call', { From: jid, CallID: 'N1', Data: { Tag: 'accept' } }, { callState: 'accepted' });
+  assert.ok(await until(() => texts().length === 1), 'lembrete mandado');
+  assert.deepEqual([texts()[0].inst, texts()[0].body.text, texts()[0].body.replyid], ['denis paraguay', 'olha aqui 👆', 'PEND1']);
+  assert.ok(calls.some((c) => c.url === '/call/reject' && c.body.id === 'N1'), 'desligou ao atender');
+  const s1 = await call('list_nudges', { id: n1.id });
+  assert.equal(s1.status, 'answered');
+  assert.equal(makes().length, 1, 'não liga de novo');
+
+  // 2) ninguém atende: 3 toques e a mensagem final
+  const n2 = await call('nudge', { ...base, attempts: 3 });
+  for (let k = 1; k <= 3; k++) {
+    assert.ok(await until(() => makes().length === 1 + k), `toque ${k}`);
+    await ev('CallLog', { callID: `M${k}`, callResult: 4, isIncoming: false, duration: 0 });
+  }
+  assert.ok(await until(async () => (await call('list_nudges', { id: n2.id })).status === 'final_sent'), 'mensagem final');
+  assert.equal(makes().length, 4, 'só 3 toques');
+  assert.deepEqual([texts().at(-1).body.text, texts().at(-1).body.replyid], ['preciso muito que você veja isso', 'PEND1']);
+  assert.equal((await call('list_nudges', { id: n2.id })).attempts, '3/3');
+
+  // 3) a pessoa responde entre os toques: para sem mandar a mensagem final
+  const textsBefore = texts().length;
+  const n3 = await call('nudge', { ...base, attempts: 3 });
+  assert.ok(await until(() => makes().length === 5));
+  nudgeChat.push({ messageid: 'RESP', chatid: jid, fromMe: false, text: 'vi agora, já respondo', messageTimestamp: Date.now() + 1000 });
+  await ev('CallLog', { callID: 'R1', callResult: 1, isIncoming: false, duration: 0 });
+  assert.ok(await until(async () => (await call('list_nudges', { id: n3.id })).status === 'replied'));
+  assert.equal(makes().length, 5);
+  assert.equal(texts().length, textsBefore, 'nada mandado');
+  nudgeChat.length = 0;
+
+  // 4) cancelar no meio
+  const n4 = await call('nudge', { ...base, attempts: 3, interval_minutes: 30 });
+  assert.ok(await until(() => makes().length === 6));
+  assert.equal((await call('cancel_nudge', { id: n4.id })).status, 'cancelled');
+  await ev('CallLog', { callID: 'X1', callResult: 4, isIncoming: false, duration: 0 });
+  await sleep(1500);
+  assert.equal(makes().length, 6);
+  assert.equal((await call('list_nudges', { active_only: true })).count, 0);
 });

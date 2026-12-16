@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { isAudio } from './transcribe.js';
 import { isImage, isPdf } from './vision.js';
+import { describeCall } from './calls.js';
 
 const TZ = process.env.TIMEZONE || 'America/Sao_Paulo';
 
@@ -157,7 +158,7 @@ export function sendMediaVia(inst, { chat_id, type, file, mimetype, caption, fil
   );
 }
 
-export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits, instanceAdmin }) {
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits, instanceAdmin, calls, nudges }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.3.0' },
     {
@@ -174,7 +175,12 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         'A base de conhecimento (list_knowledge / save_knowledge) guarda informações de cada cliente/sistema usadas nas sugestões. ' +
         'Gestão de instâncias (admin): list_instances mostra todas as instâncias do servidor uazapi; connect_instance gera o link do QR Code ' +
         '(ou código de pareamento) para conectar/reconectar; create_instance cria; disconnect_instance desconecta e delete_instance remove — ' +
-        'estas duas só depois de o usuário confirmar explicitamente. Quando uma instância cai, list_alerts traz o alerta com o link do QR Code.',
+        'estas duas só depois de o usuário confirmar explicitamente. Quando uma instância cai, list_alerts traz o alerta com o link do QR Code. ' +
+        'Ligações: make_call liga para um contato (sem áudio é só um toque; com áudio, toca o áudio quando a pessoa atende). Cada ligação precisa do ok ' +
+        'explícito do usuário para aquele número e aquela instância, como send_message. call_status / list_calls dizem se a ligação tocou, foi atendida, ' +
+        'recusada ou perdida. Não dá para ouvir nem gravar o que a pessoa fala na ligação. ' +
+        'nudge ("dar um toque") roda sozinho no servidor: liga, desliga quando atendem e responde citando a mensagem pendente com um lembrete; ' +
+        'se não atender, tenta de novo (padrão 3 vezes) e no fim manda uma mensagem final. Mostre os textos e peça o ok antes.',
     },
   );
 
@@ -1480,5 +1486,285 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
     );
   }
 
+  // ---------- Ligações ----------
+  const fmtCall = (c) => {
+    const d = describeCall(c);
+    return clean({
+      id: c.id,
+      instance: c.instance,
+      direction: c.direction === 'incoming' ? 'recebida' : 'feita',
+      viaMcp: c.viaApi || undefined,
+      to: c.direction === 'incoming' ? undefined : (c.number || String(c.peer || '').split('@')[0]),
+      from: c.direction === 'incoming' ? String(c.peer || '').split('@')[0] : undefined,
+      contact: c.contactName,
+      status: d.status,
+      result: d.label,
+      final: d.final || false,
+      answered: ['answered', 'answered_elsewhere', 'in_progress'].includes(d.status) ? true : d.final ? false : undefined,
+      talkSeconds: c.duration || undefined,
+      requestedAt: c.requestedAt ? fmtTime(Date.parse(c.requestedAt)) : undefined,
+      ringingAt: c.offeredAt ? fmtTime(Date.parse(c.offeredAt)) : undefined,
+      answeredAt: c.acceptedAt ? fmtTime(Date.parse(c.acceptedAt)) : undefined,
+      endedAt: c.endedAt ? fmtTime(Date.parse(c.endedAt)) : undefined,
+      endReason: c.endReason,
+      audio: c.audio,
+      ringLimitSeconds: c.callDuration,
+      hangUpOnAnswer: c.hangupOnAnswer || undefined,
+      hungUpAt: c.hangupAt ? fmtTime(Date.parse(c.hangupAt)) : undefined,
+      hangUpError: c.hangupError,
+      callId: c.callId,
+      confirmedByWhatsApp: c.confirmed,
+    });
+  };
+
+  if (calls) {
+    server.registerTool(
+      'call_status',
+      {
+        title: 'Situação de uma ligação',
+        description:
+          'Diz o que aconteceu com uma ligação: tocando, atendida (e quanto tempo durou), recusada, não atendida/perdida, indisponível etc., com os horários. ' +
+          'Use o "id" devolvido por make_call, ou passe só o número para ver a última ligação com ele. Vem dos eventos de ligação do WhatsApp; ' +
+          'o resultado final (com a duração) chega alguns segundos depois que a ligação termina. Não traz o áudio: não dá para ouvir o que a pessoa falou.',
+        inputSchema: {
+          id: z.string().optional().describe('Id devolvido por make_call (ou o callId do WhatsApp)'),
+          number: z.string().optional().describe('Número do contato com DDI, para ver a última ligação com ele'),
+          instance: instanceParam,
+          wait_seconds: z.number().int().min(0).max(55).default(0).describe('Espera até este tempo por um resultado final antes de responder'),
+        },
+        annotations: READ,
+      },
+      wrap(async ({ id, number, instance, wait_seconds }) => {
+        let c = id ? calls.get(id) : null;
+        if (!c && number) c = calls.list({ number, instance: instance ? (await registry.get(instance)).name : undefined, limit: 1 })[0] || null;
+        if (!c) throw new Error(id ? `Ligação ${id} não encontrada.` : 'Informe "id" (de make_call) ou "number".');
+        if (wait_seconds && !describeCall(c).final) c = await calls.waitFor(c.id, wait_seconds);
+        const out = fmtCall(c);
+        if (!c.events?.length && c.viaApi && Date.now() - Date.parse(c.requestedAt) > 60_000) {
+          out.note = 'Nenhum evento de ligação chegou ainda. Confira se o número está no WhatsApp e se a instância está conectada (whatsapp_status).';
+        }
+        return out;
+      }),
+    );
+
+    server.registerTool(
+      'list_calls',
+      {
+        title: 'Ligações recentes',
+        description:
+          'Lista as ligações recentes (feitas pelo MCP, feitas no celular e recebidas) com a situação de cada uma: atendida, recusada, perdida etc. ' +
+          'Só aparecem ligações que aconteceram depois que os eventos de ligação foram ligados no servidor.',
+        inputSchema: {
+          instance: instanceParam,
+          number: z.string().optional().describe('Filtrar por número do contato'),
+          direction: z.enum(['all', 'outgoing', 'incoming']).default('all'),
+          limit: z.number().int().min(1).max(100).default(20),
+        },
+        annotations: READ,
+      },
+      wrap(async ({ instance, number, direction, limit }) => {
+        const name = instance ? (await registry.get(instance)).name : undefined;
+        const list = calls.list({ instance: name, number, direction, limit });
+        return { count: list.length, calls: list.map(fmtCall), events: clean(calls.status()) };
+      }),
+    );
+  }
+
+  if (calls && allowSend) {
+    server.registerTool(
+      'make_call',
+      {
+        title: 'Fazer ligação (toque ou áudio)',
+        description:
+          'Liga para um contato do WhatsApp pela instância indicada. ANTES de chamar, confirme com o usuário o número, a instância e o áudio: ' +
+          'cada ligação precisa do ok explícito dele, como uma mensagem. Sem áudio é só um TOQUE: o telefone toca, mas não há voz nos dois sentidos ' +
+          'e, por padrão, desliga assim que a pessoa atende (hang_up_on_answer), para ela ver a mensagem rápido; se ninguém atender, cai sozinha em ' +
+          'ring_seconds (padrão 30). Use para chamar atenção para uma mensagem importante ou quando a pessoa demora a responder. Com áudio (audio_url ou audio_message_id), o áudio ' +
+          'toca quando a pessoa atende e a ligação cai quando ele termina. Não dá para ouvir nem gravar o que a pessoa fala. A resposta da uazapi é só ' +
+          '"pedido aceito"; para saber se tocou/foi atendida, use call_status com o id devolvido (ou wait_seconds aqui).',
+        inputSchema: {
+          number: z.string().describe('Número do contato com DDI (ex.: 5562999999999). Não liga para grupos.'),
+          instance: instanceParam,
+          ring_seconds: z
+            .number()
+            .int()
+            .min(5)
+            .max(600)
+            .optional()
+            .describe('Duração máxima da ligação em segundos (a ligação cai sozinha). Padrão: 30 sem áudio; sem limite com áudio (cai no fim do áudio).'),
+          audio_url: z
+            .string()
+            .optional()
+            .describe('Áudio para tocar quando atenderem: link http(s) público, data URI ou base64 (MP3, WAV ou OGG/Opus, até 25 MB)'),
+          audio_message_id: z.string().optional().describe('Id de uma mensagem de áudio do WhatsApp (de read_messages) para tocar na ligação'),
+          hang_up_on_answer: z.boolean().optional().describe('Desligar assim que a pessoa atender (o "toque"). Padrão: sim sem áudio, não com áudio.'),
+          wait_seconds: z.number().int().min(0).max(55).default(0).describe('Espera até este tempo pelo resultado (atendeu, recusou...) antes de responder'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      wrap(async ({ number, instance, ring_seconds, audio_url, audio_message_id, hang_up_on_answer, wait_seconds }) => {
+        if (String(number).includes('@g.us')) throw new Error('Não dá para ligar para grupo.');
+        if (audio_url && audio_message_id) throw new Error('Use audio_url ou audio_message_id, não os dois.');
+        const inst = await registry.get(instance);
+        let fileUrl = audio_url;
+        if (audio_message_id) {
+          const r = await inst.client.download({ id: audio_message_id, generate_mp3: true });
+          fileUrl = r?.fileURL;
+          if (!fileUrl) throw new Error('Não consegui o link do áudio dessa mensagem.');
+        }
+        const { item, raw: r } = await calls.dial(inst, {
+          number,
+          ringSeconds: ring_seconds,
+          fileUrl,
+          hangupOnAnswer: hang_up_on_answer,
+          audioLabel: audio_message_id ? `mensagem ${audio_message_id}` : 'link',
+        });
+        const c = wait_seconds ? await calls.waitFor(item.id, wait_seconds) : item;
+        return clean({
+          called: true,
+          ...fmtCall(c),
+          uazapi: r?.response,
+          audioPlayback: r?.audio?.playback,
+          next: describeCall(c).final ? undefined : `Use call_status com id "${item.id}" para ver se tocou e se a pessoa atendeu.`,
+        });
+      }),
+    );
+
+    server.registerTool(
+      'reject_call',
+      {
+        title: 'Recusar ligação recebida',
+        description:
+          'Recusa uma ligação que está chegando agora na instância. Sem number/call_id, recusa a ligação que está tocando. ' +
+          'Só chame quando o usuário pedir.',
+        inputSchema: {
+          instance: instanceParam,
+          number: z.string().optional().describe('Número de quem está ligando (DDI + número)'),
+          call_id: z.string().optional().describe('callId da ligação (de list_calls)'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      },
+      wrap(async ({ instance, number, call_id }) => {
+        const inst = await registry.get(instance);
+        const r = await inst.client.rejectCall(clean({ number: number ? String(number).split('@')[0].replace(/\D/g, '') : undefined, id: call_id }));
+        return clean({ rejected: true, instance: inst.name, response: r?.response || r?.message });
+      }),
+    );
+  }
+
+  if (calls && nudges && allowSend) {
+    const fmtNudge = (n) =>
+      clean({
+        id: n.id,
+        status: n.status,
+        instance: n.instance,
+        chat: n.chatId,
+        calling: n.callNumber,
+        message: n.messageId,
+        attempts: `${n.attemptsDone}/${n.attempts}`,
+        intervalSeconds: n.intervalSeconds,
+        nextAttemptAt: n.nextAttemptAt ? fmtTime(Date.parse(n.nextAttemptAt)) : undefined,
+        reminderText: n.reminderText,
+        finalText: n.finalText,
+        reminderSentId: n.reminderMessageId,
+        finalSentId: n.finalMessageId,
+        startedAt: fmtTime(Date.parse(n.createdAt)),
+        calls: n.callIds?.map((id) => {
+          const c = calls.get(id);
+          return c ? `${fmtTime(Date.parse(c.requestedAt))}: ${describeCall(c).label}` : id;
+        }),
+        log: n.log?.map((l) => `${fmtTime(Date.parse(l.at))} ${l.text}`),
+        error: n.error,
+        note: n.note,
+      });
+
+    server.registerTool(
+      'nudge',
+      {
+        title: 'Dar um toque (ligar e lembrar de uma mensagem)',
+        description:
+          'Padrão para notificar alguém rápido sobre uma mensagem que espera resposta (ex.: precisa de uma informação para terminar uma tarefa, ' +
+          'ou a pessoa está demorando a responder). Roda sozinho no servidor, sem precisar acompanhar: ' +
+          '1) liga para a pessoa (só toque, sem voz) e DESLIGA assim que ela atende; 2) logo que ela atende, responde CITANDO message_id com reminder_text ' +
+          '(lembrete curto, ex.: "olha aqui 👆"), para ela entender que a ligação era sobre aquilo; 3) se não atender, espera a ligação cair, espera ' +
+          'interval_minutes e liga de novo, até attempts tentativas (padrão 3); 4) se no fim ela não respondeu, manda final_text citando a mesma mensagem. ' +
+          'Para sozinho se a pessoa responder na conversa. ANTES de chamar: mostre ao usuário quem vai receber as ligações, de qual instância, ' +
+          'o lembrete e a mensagem final (escritos no jeito daquele número, veja get_style) e só chame depois do ok explícito dele; esse ok vale para a sequência toda. ' +
+          'Acompanhe com list_nudges; cancel_nudge para no meio.',
+        inputSchema: {
+          chat_id: z.string().describe('Conversa onde está a mensagem pendente: número do contato com DDI ou id do grupo (…@g.us)'),
+          message_id: z.string().describe('Id da mensagem que espera resposta (a que será citada no lembrete)'),
+          instance: instanceParam,
+          call_number: z.string().optional().describe('Número para ligar (DDI + número). Padrão: o da conversa. Obrigatório se chat_id for grupo.'),
+          reminder_text: z.string().min(1).max(1000).describe('Lembrete mandado citando a mensagem assim que a pessoa atende'),
+          final_text: z.string().max(1000).optional().describe('Mensagem final citando a mensagem, se depois das tentativas ela não respondeu'),
+          attempts: z.number().int().min(1).max(5).default(3).describe('Quantas ligações no máximo'),
+          interval_minutes: z.number().min(0.5).max(30).default(2).describe('Espera entre uma ligação que não foi atendida e a próxima'),
+          ring_seconds: z.number().int().min(10).max(60).default(30).describe('Quanto tempo cada ligação toca antes de cair'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      wrap(async ({ chat_id, message_id, instance, call_number, reminder_text, final_text, attempts, interval_minutes, ring_seconds }) => {
+        const inst = await registry.get(instance);
+        const chatId = toChatId(chat_id);
+        const isGroup = chatId.endsWith('@g.us');
+        if (isGroup && !call_number) throw new Error('Em grupo, informe call_number (o número da pessoa que vai receber as ligações).');
+        const callNumber = call_number || chatId;
+        const n = nudges.start({
+          instance: inst.name,
+          chatId,
+          callNumber,
+          messageId: message_id,
+          reminderText: reminder_text,
+          finalText: final_text,
+          attempts,
+          intervalSeconds: Math.round(interval_minutes * 60),
+          ringSeconds: ring_seconds,
+        });
+        return { started: true, ...fmtNudge(n), next: `Rodando no servidor. Veja com list_nudges (id "${n.id}").` };
+      }),
+    );
+
+    server.registerTool(
+      'list_nudges',
+      {
+        title: 'Toques em andamento e recentes',
+        description: 'Mostra os toques (nudge): em andamento, atendidos (lembrete mandado), respondidos, sem resposta (mensagem final mandada) ou cancelados, com cada ligação.',
+        inputSchema: {
+          id: z.string().optional(),
+          active_only: z.boolean().default(false),
+          limit: z.number().int().min(1).max(50).default(10),
+        },
+        annotations: READ,
+      },
+      wrap(async ({ id, active_only, limit }) => {
+        if (id) {
+          const n = nudges.get(id);
+          if (!n) throw new Error(`Toque ${id} não encontrado.`);
+          return fmtNudge(n);
+        }
+        const list = nudges.list({ active: active_only, limit });
+        return { count: list.length, nudges: list.map(fmtNudge) };
+      }),
+    );
+
+    server.registerTool(
+      'cancel_nudge',
+      {
+        title: 'Cancelar toque',
+        description: 'Para um toque em andamento (não liga mais e não manda a mensagem final).',
+        inputSchema: { id: z.string() },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      wrap(async ({ id }) => {
+        const n = nudges.cancel(id);
+        if (!n) throw new Error(`Toque ${id} não encontrado.`);
+        return { id, status: n.status };
+      }),
+    );
+  }
+
   return server;
+
+
 }
