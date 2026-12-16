@@ -33,6 +33,7 @@ const calls = [];
 const outboxDownloads = [];
 const flaky = {};
 const nudgeChat = []; // mensagens da conversa usada no teste do toque
+const freshChats = {}; // conversas do teste de mensagem nova antes de enviar
 // Estado das instâncias na uazapi simulada (gestão de instâncias e vigia de quedas)
 const instState = { 'denis vindi': 'connected', 'denis paraguay': 'connected', outra: 'connected' };
 const adminCalls = [];
@@ -173,6 +174,8 @@ before(async () => {
         ] });
       }
       if (req.url === '/message/find' && reqBody.chatid === '595981666666@s.whatsapp.net') return json({ messages: nudgeChat.slice().reverse() });
+      if (req.url === '/message/find' && reqBody.chatid === 'SLOW@s.whatsapp.net') return void setTimeout(() => json({ messages: [] }), 5000);
+      if (req.url === '/message/find' && freshChats[reqBody.chatid]) return json({ messages: freshChats[reqBody.chatid].slice().reverse().slice(0, reqBody.limit), pagination: { hasMore: freshChats[reqBody.chatid].length > reqBody.limit } });
       if (req.url === '/message/find' && reqBody.chatid === ANA) {
         return json({ messages: [{ messageid: 'P1', chatid: ANA, fromMe: true, text: 'Ana, te liguei e já resolvemos o orçamento', messageTimestamp: Date.now() - 5 * 60 * 1000 }] });
       }
@@ -229,6 +232,7 @@ before(async () => {
       MONITOR_RULES: 'denis paraguay=*;denis vindi=group:vindi;denis vindi=contact:bilal;denis paraguay=contact:Bilal',
       WEBHOOK_SECRET,
       DEBOUNCE_SECONDS: '1',
+      SEND_CHECK_TIMEOUT_MS: '600',
       RELAY_RULES: 'denis paraguay|comprovante|comprovante,pix,@imagem|pagamento|movimenta|0.02;denis paraguay|transferencia|transfer|movimenta|pagamento|0.02;denis paraguay|pedido|pedido,@documento|movimenta,pagamento||0.02',
       RELAY_SENDERS: 'crown mobile',
       KNOWLEDGE_TESTE_ENV: 'Crown Mobile | * | denis paraguay\n\nTransferência PY → SP: Logística > Nova transferência.',
@@ -1116,4 +1120,107 @@ test('dar um toque (nudge): atendeu -> lembrete; sem resposta -> 3 toques e mens
   await sleep(1500);
   assert.equal(makes().length, 9);
   assert.equal((await call('list_nudges', { active_only: true })).count, 0);
+});
+
+test('mensagem nova antes de enviar: check_new_since segura, force envia, approve_reply confere sozinho', async () => {
+  const token = await oauthLogin();
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    return { error: r.isError ? r.content[0].text : null, data: r.isError ? null : JSON.parse(r.content[0].text) };
+  };
+  const jid = '595981777777@s.whatsapp.net';
+  const chat = (freshChats[jid] = []);
+  const t0 = Date.now() - 10 * 60 * 1000;
+  chat.push({ messageid: 'F1', chatid: jid, fromMe: false, senderName: 'Cliente', text: 'Denis, onde está a nota 4521?', messageTimestamp: t0 });
+  const texts = () => calls.filter((c) => c.url === '/send/text' && c.body.number === jid);
+
+  // read_messages devolve latestId para usar como referência
+  const read = await call('read_messages', { chat_id: jid, instance: 'denis paraguay', transcribe_audio: false, read_images: false, read_documents: false });
+  assert.equal(read.data.latestId, 'F1');
+
+  // nada novo: envia (a checagem roda sozinha, usando a última mensagem lida)
+  const s1 = await call('send_message', { chat_id: jid, text: 'tá na pasta de notas', instance: 'denis paraguay' });
+  assert.equal(s1.data.sent, true);
+  assert.equal(s1.data.freshCheck.checked, true);
+  assert.equal(s1.data.freshCheck.since, 'F1');
+  assert.equal(typeof s1.data.freshCheck.ms, 'number');
+  assert.equal(texts().length, 1);
+
+  // padrão: sem check_new_since, segura se chegou algo depois da última lida
+  chat.push({ messageid: 'F1b', chatid: jid, fromMe: false, senderName: 'Cliente', text: 'cadê?', messageTimestamp: t0 + 30_000 });
+  const d1 = await call('send_message', { chat_id: jid, text: 'tá na pasta de notas', instance: 'denis paraguay' });
+  assert.equal(d1.data.held, true);
+  assert.deepEqual(d1.data.newMessages.map((m) => m.text), ['cadê?']);
+  // o que voltou no held conta como lido: mandar de novo sem novidade sai
+  const d2 = await call('send_message', { chat_id: jid, text: 'tá na pasta de notas', instance: 'denis paraguay' });
+  assert.equal(d2.data.sent, true);
+  assert.equal(texts().length, 2);
+
+  // a pessoa manda "já achei" depois: segura e mostra o que chegou
+  chat.push({ messageid: 'F2', chatid: jid, fromMe: false, senderName: 'Cliente', text: 'já achei', messageTimestamp: t0 + 60_000 });
+  const s2 = await call('send_message', { chat_id: jid, text: 'tá na pasta de notas', instance: 'denis paraguay', check_new_since: 'F1' });
+  assert.equal(s2.data.held, true);
+  assert.equal(s2.data.sent, false);
+  assert.deepEqual(s2.data.newMessages.map((m) => m.text), ['cadê?', 'já achei']);
+  assert.equal(s2.data.latestId, 'F2');
+  assert.equal(texts().length, 2, 'nada enviado quando segura');
+
+  // mesma coisa pelas outras ferramentas de envio
+  assert.equal((await call('send_location', { chat_id: jid, latitude: 1, longitude: 2, instance: 'denis paraguay', check_new_since: 'F1' })).data.held, true);
+  assert.equal((await call('send_menu', { chat_id: jid, type: 'poll', text: 'qual?', options: ['a', 'b'], instance: 'denis paraguay', check_new_since: 'F1' })).data.held, true);
+  assert.equal((await call('send_media', { chat_id: jid, type: 'image', file_url: 'https://example.com/a.jpg', instance: 'denis paraguay', check_new_since: 'F1' })).data.held, true);
+
+  // force: envia mesmo assim
+  const s3 = await call('send_message', { chat_id: jid, text: 'beleza', instance: 'denis paraguay', check_new_since: 'F1', force: true });
+  assert.equal(s3.data.sent, true);
+  assert.equal(s3.data.freshCheck.reason, 'force');
+  assert.equal(texts().length, 3);
+
+  // mensagem minha depois da referência não segura; referência por data/hora também funciona
+  chat.push({ messageid: 'F3', chatid: jid, fromMe: true, text: 'beleza', messageTimestamp: t0 + 120_000 });
+  assert.equal((await call('send_message', { chat_id: jid, text: 'ok', instance: 'denis paraguay', check_new_since: 'F2' })).data.sent, true);
+  assert.equal((await call('send_message', { chat_id: jid, text: 'ok', instance: 'denis paraguay', check_new_since: new Date(t0 + 30_000).toISOString() })).data.held, true);
+  assert.equal((await call('send_message', { chat_id: jid, text: 'ok', instance: 'denis paraguay', check_new_since: new Date(t0 + 90_000).toISOString() })).data.sent, true);
+
+  // referência que não aparece nas mensagens: segura por segurança e avisa
+  const s4 = await call('send_message', { chat_id: jid, text: 'ok', instance: 'denis paraguay', check_new_since: 'SUMIU' });
+  assert.equal(s4.data.held, true);
+  assert.equal(s4.data.referenceNotFound, true);
+
+  // approve_reply: confere a partir da mensagem que gerou a sugestão
+  const jid2 = '595981888888@s.whatsapp.net';
+  const chat2 = (freshChats[jid2] = []);
+  const q1 = { messageid: 'Q1', chatid: jid2, fromMe: false, senderName: 'Cliente', text: 'cadê o pedido CM-9?', messageTimestamp: Date.now() };
+  chat2.push(q1);
+  await hook(WEBHOOK_SECRET, event('denis paraguay', jid2, q1));
+  let item;
+  for (let i = 0; i < 50 && !item; i++) {
+    await sleep(100);
+    item = ((await call('list_pending_replies', {})).data.replies || []).find((r) => r.chatId === jid2);
+  }
+  assert.ok(item, `sugestão criada, logs:\n${logs.slice(-2000)}`);
+  chat2.push({ messageid: 'Q2', chatid: jid2, fromMe: false, senderName: 'Cliente', text: 'já achei, valeu', messageTimestamp: Date.now() + 1000 });
+  const a1 = await call('approve_reply', { id: item.id });
+  assert.equal(a1.data.held, true);
+  assert.equal(a1.data.pendingStill, true);
+  assert.deepEqual(a1.data.newMessages.map((m) => m.text), ['já achei, valeu']);
+  assert.equal(texts().length, 5);
+  assert.ok((await call('list_pending_replies', {})).data.replies.some((r) => r.id === item.id), 'continua pendente');
+  const a2 = await call('approve_reply', { id: item.id, text: 'show, qualquer coisa me chama', force: true });
+  assert.equal(a2.data.sent, true);
+  assert.equal(calls.filter((c) => c.url === '/send/text' && c.body.number === jid2).at(-1).body.text, 'show, qualquer coisa me chama');
+
+  // uazapi lenta: não trava, envia e avisa
+  const t = Date.now();
+  const slow = await call('send_message', { chat_id: 'SLOW@s.whatsapp.net', text: 'oi', instance: 'denis paraguay', check_new_since: 'X1' });
+  assert.equal(slow.data.sent, true);
+  assert.equal(slow.data.freshCheck.checked, false);
+  assert.match(slow.data.freshCheck.reason, /enviado assim mesmo/);
+  assert.ok(Date.now() - t < 2500, `não travou (${Date.now() - t} ms)`);
+  // sem nada lido daquela conversa: envia e avisa que não havia referência
+  const nr = await call('send_message', { chat_id: '595981999999', text: 'oi', instance: 'denis paraguay' });
+  assert.equal(nr.data.sent, true);
+  assert.match(nr.data.freshCheck.reason, /sem referência/);
+  const st = (await call('monitor_status', {})).data.sendCheck;
+  assert.ok(st.checks >= 8 && st.held >= 6 && st.skipped >= 1 && st.noReference >= 1 && typeof st.avgMs === 'number', JSON.stringify(st));
 });

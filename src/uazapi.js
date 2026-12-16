@@ -105,8 +105,8 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000, minGapM
 
     groupInfo: (groupjid, { force = false } = {}) => request('POST', '/group/info', { body: { groupjid, force } }),
 
-    findMessages: ({ chatid, id, messageType, limit = 50, offset = 0 }) =>
-      request('POST', '/message/find', { body: { chatid, id, messageType, limit, offset } }),
+    findMessages: ({ chatid, id, messageType, limit = 50, offset = 0, timeoutMs }) =>
+      request('POST', '/message/find', { body: { chatid, id, messageType, limit, offset }, timeoutMs }),
 
     findChats: (filters) => request('POST', '/chat/find', { body: filters }),
 

@@ -135,6 +135,28 @@ function wrap(fn) {
   };
 }
 
+// Checagem de mensagem nova antes de enviar: o que o Claude já viu em cada conversa e estatísticas de velocidade.
+// Fica no nível do módulo porque cada sessão MCP cria um servidor novo.
+const CHECK_TIMEOUT_MS = Number(process.env.SEND_CHECK_TIMEOUT_MS || 3000);
+const seenByChat = new Map(); // "instância|chat" -> { id, time }
+const checkStats = { checks: 0, held: 0, skipped: 0, noReference: 0, totalMs: 0, lastMs: undefined, maxMs: 0, lastSkipReason: undefined };
+function markSeen(instName, chatid, m) {
+  if (!m) return;
+  const id = m.messageid || m.id;
+  const n = Number(m.messageTimestamp || 0);
+  const time = n < 1e12 ? n * 1000 : n;
+  const key = `${instName}|${chatid}`;
+  const prev = seenByChat.get(key);
+  if (prev && prev.time > time) return;
+  seenByChat.set(key, { id, time });
+  if (seenByChat.size > 2000) seenByChat.delete(seenByChat.keys().next().value);
+}
+export function sendCheckStats() {
+  const { totalMs, ...rest } = checkStats;
+  const timed = checkStats.checks - checkStats.skipped;
+  return { ...rest, avgMs: timed > 0 ? Math.round(totalMs / timed) : undefined, timeoutMs: CHECK_TIMEOUT_MS, chatsWithReference: seenByChat.size };
+}
+
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
 const instanceParam = z
@@ -180,9 +202,141 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         'explícito do usuário para aquele número e aquela instância, como send_message. call_status / list_calls dizem se a ligação tocou, foi atendida, ' +
         'recusada ou perdida. Não dá para ouvir nem gravar o que a pessoa fala na ligação. ' +
         'nudge ("dar um toque") roda sozinho no servidor: liga, desliga quando atendem e responde citando a mensagem pendente com um lembrete; ' +
-        'se não atender, tenta de novo (padrão 3 vezes) e no fim manda uma mensagem final. Mostre os textos e peça o ok antes.',
+        'se não atender, tenta de novo (padrão 3 vezes) e no fim manda uma mensagem final. Mostre os textos e peça o ok antes. ' +
+        'Mensagem nova antes de enviar: todo envio numa conversa confere antes, sozinho e rápido, se a outra pessoa mandou algo depois da última ' +
+        'mensagem que você leu (read_messages) ou da que gerou a sugestão (approve_reply). Se mandou, nada é enviado e volta held: true com as ' +
+        'mensagens novas (áudio transcrito, imagem descrita). Decida: se muda a resposta, refaça e mostre de novo; se não muda, envie com force: true. ' +
+        'Se a conferência falhar ou demorar, o envio sai assim mesmo e o resultado avisa em freshCheck.',
     },
   );
+
+  // ---- Checagem de "mensagem nova antes de enviar" ----
+  // check_new_since = id da última mensagem que o Claude leu (ou data/hora). Antes de enviar, olha se a outra pessoa
+  // mandou algo depois disso. Se mandou, NÃO envia e devolve o que chegou (held). force:true envia mesmo assim.
+  const tsOf = (m) => {
+    const n = Number(m?.messageTimestamp || 0);
+    return n < 1e12 ? n * 1000 : n;
+  };
+  const idMatches = (m, ref) => {
+    const ids = [m?.messageid, m?.id].filter(Boolean).map(String);
+    return ids.some((id) => id === ref || id.endsWith(`:${ref}`) || ref.endsWith(`:${id}`));
+  };
+  function parseSince(ref) {
+    const raw = String(ref || '').trim();
+    if (/^\d{10,13}$/.test(raw)) {
+      const n = Number(raw);
+      return { time: n < 1e12 ? n * 1000 : n };
+    }
+    if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(raw) && !Number.isNaN(Date.parse(raw))) return { time: Date.parse(raw) };
+    return { id: raw };
+  }
+
+  async function newSince(inst, chatid, ref, fallbackTime) {
+    const since = parseSince(ref);
+    let raw = [];
+    let refFound = !since.id;
+    for (const limit of since.id ? [20, 60] : [20]) {
+      const r = await inst.client.findMessages({ chatid, limit, offset: 0, timeoutMs: CHECK_TIMEOUT_MS });
+      raw = (r?.messages || []).slice().sort((a, b) => tsOf(a) - tsOf(b));
+      if (!since.id || raw.some((m) => idMatches(m, since.id))) {
+        refFound = true;
+        break;
+      }
+      if (!r?.pagination?.hasMore && (r?.messages || []).length < limit) break;
+    }
+    let after;
+    if (!refFound && fallbackTime) {
+      since.time = fallbackTime;
+      refFound = true;
+    }
+    if (since.time) after = raw.filter((m) => tsOf(m) > since.time);
+    else if (refFound) {
+      const idx = raw.findIndex((m) => idMatches(m, since.id));
+      const refTs = tsOf(raw[idx]);
+      after = raw.slice(idx + 1).filter((m) => tsOf(m) >= refTs);
+    } else after = raw.slice(-10); // referência sumiu (muita coisa depois dela): por segurança, mostra as últimas
+    const incoming = after.filter((m) => !m.fromMe);
+    return { incoming, refFound, mineAfter: after.filter((m) => m.fromMe).length };
+  }
+
+  // Confere se chegou mensagem nova antes de enviar. Roda SEMPRE que há um ponto de referência: o que foi passado em
+  // check_new_since, ou senão a mensagem mais nova que o Claude já recebeu daquela conversa (read_messages, fetch_history, held).
+  // Rápido: uma consulta leve (últimas 20 mensagens, sem mídia). Só quando há mensagem nova é que áudio/imagem/PDF são lidos.
+  // Se a consulta falhar ou passar do tempo, NÃO trava: envia e avisa em freshCheck.
+  // Devolve { held } (nada enviado) ou { check } (resumo para juntar ao resultado do envio).
+  async function freshCheck(inst, chat_id, ref, force, fallbackTime) {
+    const chatid = toChatId(chat_id);
+    if (force) return { check: { checked: false, reason: 'force' } };
+    const seen = seenByChat.get(`${inst.name}|${chatid}`);
+    const reference = ref || seen?.id || (seen?.time ? new Date(seen.time).toISOString() : undefined);
+    if (!reference) {
+      checkStats.noReference++;
+      return { check: { checked: false, reason: 'sem referência: leia a conversa com read_messages antes, ou passe check_new_since' } };
+    }
+    checkStats.checks++;
+    const started = Date.now();
+    let found;
+    try {
+      found = await Promise.race([
+        newSince(inst, chatid, String(reference), fallbackTime ?? (ref ? undefined : seen?.time)),
+        new Promise((_, rej) => setTimeout(() => rej(new Error(`passou de ${CHECK_TIMEOUT_MS} ms`)), CHECK_TIMEOUT_MS + 500)),
+      ]);
+    } catch (err) {
+      checkStats.skipped++;
+      checkStats.lastSkipReason = `${new Date().toISOString()} ${err.message}`;
+      console.warn(`[checagem] ${inst.name} ${chatid}: não deu para conferir (${err.message}); enviando assim mesmo`);
+      return { check: { checked: false, reason: `não deu para conferir mensagem nova (${err.message}); enviado assim mesmo` } };
+    }
+    const ms = Date.now() - started;
+    checkStats.totalMs += ms;
+    checkStats.lastMs = ms;
+    checkStats.maxMs = Math.max(checkStats.maxMs, ms);
+    if (!found.incoming.length) return { check: { checked: true, newMessages: 0, ms, since: reference } };
+    checkStats.held++;
+    console.log(`[checagem] ${inst.name} ${chatid}: ${found.incoming.length} mensagem(ns) nova(s) depois de ${reference}; envio segurado (${ms} ms)`);
+    const msgs = found.incoming.slice(-10);
+    const [transcripts, images, docs] = await Promise.all([
+      transcriber ? transcriber.transcribeAll(inst, msgs, 5).catch(() => new Map()) : new Map(),
+      vision ? vision.describeAll(inst, msgs, 3, (m) => messageText(m) || '').catch(() => new Map()) : new Map(),
+      vision ? vision.readDocuments(inst, msgs, 3, (m) => messageText(m) || '').catch(() => new Map()) : new Map(),
+    ]);
+    const newMessages = msgs.map((m) => {
+      const id = m.messageid || m.id;
+      const f = formatMessage(m, transcripts.get(id), images.get(id), docs.get(id));
+      delete f.chat;
+      delete f.status;
+      return f;
+    });
+    markSeen(inst.name, chatid, msgs.at(-1)); // o Claude acabou de ver estas
+    return {
+      held: clean({
+        sent: false,
+        held: true,
+        instance: inst.name,
+        chat: chatid,
+        newMessageCount: found.incoming.length,
+        newMessages,
+        referenceNotFound: found.refFound ? undefined : true,
+        checkMs: ms,
+        note:
+          'NADA FOI ENVIADO: chegou mensagem nova depois da última que você leu. Leia o que chegou e decida. ' +
+          'Se muda a resposta (ex.: "já achei", nova pergunta, mudou de assunto): refaça o texto e mostre de novo ao usuário. ' +
+          'Se não muda (ex.: "cadê?", "e aí?", "ainda não achei"): chame de novo com o mesmo texto e force: true — o ok do usuário continua valendo.',
+        latestId: newMessages.at(-1)?.id,
+      }),
+    };
+  }
+
+  const checkParam = z
+    .string()
+    .optional()
+    .describe(
+      'Opcional. Ponto de referência: id de mensagem ("latestId" de read_messages) ou data/hora ISO. Sem ele, o servidor usa a mensagem mais nova que você já leu desta conversa. Antes de todo envio o servidor confere (rápido) se a outra pessoa mandou algo depois; se mandou, NÃO envia e devolve held: true com as mensagens novas (áudio transcrito, imagem descrita).',
+    );
+  const forceParam = z
+    .boolean()
+    .default(false)
+    .describe('Enviar mesmo com mensagem nova (depois de um held, quando a resposta continua valendo)');
 
   // Executa em várias instâncias e junta os resultados, marcando a origem.
   async function across(instance, fn) {
@@ -407,7 +561,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       description:
         'Lê as mensagens de um grupo ou conversa, das mais antigas para as mais recentes dentro da página. offset=0 traz as mais recentes; use nextOffset para voltar no histórico. ' +
         'Áudios vêm com o texto em "transcription", imagens com o conteúdo lido em "imageContent", PDFs em "documentContent"; ligações aparecem como mensagens do tipo call. ' +
-        'Para mensagens mais antigas do que as guardadas, use fetch_history.',
+        'Para mensagens mais antigas do que as guardadas, use fetch_history. ' +
+        'O servidor guarda a mais nova que você leu (latestId) e confere antes de cada envio se chegou algo depois.',
       inputSchema: {
         chat_id: z.string().describe('Id do grupo (…@g.us) ou do contato (número com DDI ou …@s.whatsapp.net)'),
         instance: instanceParam,
@@ -436,10 +591,12 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         const id = m.messageid || m.id;
         return formatMessage(m, transcripts.get(id), images.get(id), docs.get(id));
       });
+      if (offset === 0) markSeen(inst.name, chatid, raw.at(-1));
       return clean({
         instance: inst.name,
         chat: chatid,
         count: messages.length,
+        latestId: offset === 0 ? messages.at(-1)?.id : undefined,
         messages,
         hasMore: r?.pagination?.hasMore,
         nextOffset: r?.pagination?.hasMore ? r.pagination.nextOffset : undefined,
@@ -534,6 +691,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       await readStored().catch(() => {});
       let raw = [...all.values()].sort((a, b) => tsMs(a.messageTimestamp) - tsMs(b.messageTimestamp));
       if (sinceMs) raw = raw.filter((m) => tsMs(m.messageTimestamp) >= sinceMs);
+      markSeen(inst.name, chatid, raw.at(-1));
       const cap = (m) => messageText(m) || '';
       const [transcripts, images, docs] = await Promise.all([
         transcribe_audio && transcriber ? transcriber.transcribeAll(inst, raw, max_media, { spread: true }) : new Map(),
@@ -627,7 +785,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         inputSchema: {},
         annotations: READ,
       },
-      wrap(async () => monitor.status()),
+      wrap(async () => ({ ...monitor.status(), sendCheck: clean(sendCheckStats()) })),
     );
 
     server.registerTool(
@@ -801,18 +959,37 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           title: 'Aprovar e enviar sugestão',
           description:
             'ENVIA no WhatsApp uma resposta sugerida, pela instância e conversa dela. Só chame depois que o usuário aprovar explicitamente. ' +
-            'Sem "text", envia a sugestão como está ("ok"); com "text", envia o texto editado pelo usuário no lugar.',
+            'Sem "text", envia a sugestão como está ("ok"); com "text", envia o texto editado pelo usuário no lugar. ' +
+            'Antes de enviar, confere sozinho se a pessoa mandou algo depois da mensagem que gerou a sugestão; se mandou, NÃO envia e devolve held: true ' +
+            'com as mensagens novas (a sugestão continua pendente). Se a resposta ainda vale, chame de novo com force: true; se não, refaça o texto e mostre ao usuário.',
           inputSchema: {
             id: z.string().describe('Id da sugestão (de list_pending_replies)'),
             text: z.string().min(1).max(4096).optional().describe('Texto editado pelo usuário (opcional)'),
             quote_last_message: z.boolean().default(false).describe('Enviar como resposta citando a última mensagem da conversa'),
+            check_new_since: z
+              .string()
+              .optional()
+              .describe('Ponto de referência (id de mensagem ou data/hora). Padrão: a mensagem que gerou a sugestão. Passe o latestId se você já leu mensagens mais novas.'),
+            force: forceParam,
           },
           annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         },
-        wrap(async ({ id, text, quote_last_message }) => {
+        wrap(async ({ id, text, quote_last_message, check_new_since, force }) => {
           const item = store.get(id);
           if (!item) throw new Error(`Sugestão ${id} não encontrada.`);
           if (item.status !== 'pending') throw new Error(`Sugestão ${id} não está pendente (status: ${item.status}). Nada foi enviado.`);
+          const created = item.createdAt ? Date.parse(item.createdAt) : undefined;
+          const seen = seenByChat.get(`${item.instance}|${item.chatId}`);
+          const ref =
+            check_new_since ||
+            (seen?.id && seen.time > (created || 0) ? seen.id : undefined) ||
+            item.lastMessageId ||
+            (created ? new Date(created).toISOString() : undefined);
+          // se a mensagem de referência não for achada, usa a hora em que a sugestão foi criada
+          const { held, check } = await freshCheck(await registry.get(item.instance), item.chatId, ref, force, check_new_since ? undefined : created);
+          if (held) return { ...held, id, suggestion: item.suggestion, pendingStill: true };
+          const now = store.get(id);
+          if (now?.status !== 'pending') throw new Error(`Sugestão ${id} não está mais pendente (status: ${now?.status}). Nada foi enviado.`);
           const finalText = (text || item.suggestion).trim();
           // marca antes de enviar para evitar envio duplo em chamadas simultâneas
           store.update(id, { status: 'sending' });
@@ -822,7 +999,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
               clean({ number: item.chatId, text: finalText, replyid: quote_last_message ? item.lastMessageId : undefined, linkPreview: true }),
             );
             store.update(id, { status: 'sent', sentText: finalText, edited: Boolean(text), sentMessageId: r?.messageid || r?.id, decidedAt: new Date().toISOString() });
-            return clean({ sent: true, id, instance: item.instance, chat: item.chatName || item.chatId, text: finalText, edited: Boolean(text) || undefined });
+            return clean({ sent: true, id, instance: item.instance, chat: item.chatName || item.chatId, text: finalText, edited: Boolean(text) || undefined, freshCheck: check });
           } catch (err) {
             store.update(id, { status: 'failed', error: err.message, decidedAt: new Date().toISOString() });
             throw err;
@@ -985,8 +1162,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
 
   if (allowSend) {
     const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
-    const sent = (inst, r) =>
-      clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status });
+    const sent = (inst, r, check) =>
+      clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status, freshCheck: check });
 
     server.registerTool(
       'edit_message',
@@ -1038,7 +1215,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           'já com chat_id, instance, type (use "document" para mandar sem perder qualidade), file_name e caption. ' +
           'A resposta traz um link de upload (30 min, uso único) com o destino gravado nele e o comando curl; rode o curl com o caminho do arquivo ' +
           'e o envio acontece na hora (a resposta do curl confirma o envio). O arquivo não passa pela conversa. ' +
-          'Mostre ao usuário o destino, o arquivo e a legenda e só envie (ou peça o link) depois do ok dele.',
+          'Mostre ao usuário o destino, o arquivo e a legenda e só envie (ou peça o link) depois do ok dele. ' +
+          'Antes do envio (ou da criação do link de upload) confere sozinho se chegou mensagem nova; se chegou, devolve held: true e não envia.',
         inputSchema: {
           chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
           type: z.enum(['image', 'video', 'audio', 'ptt', 'document', 'sticker']),
@@ -1053,11 +1231,15 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           file_name: z.string().max(200).optional().describe('Nome do arquivo, para documentos (ex.: relatorio.pdf)'),
           reply_to_message_id: z.string().optional().describe('Id da mensagem a ser respondida/citada'),
           instance: instanceParam,
+          check_new_since: checkParam,
+          force: forceParam,
         },
         annotations: WRITE,
       },
-      wrap(async ({ chat_id, type, file_url, file_base64, mime_type, caption, file_name, reply_to_message_id, instance }) => {
+      wrap(async ({ chat_id, type, file_url, file_base64, mime_type, caption, file_name, reply_to_message_id, instance, check_new_since, force }) => {
         if (file_url && file_base64) throw new Error('Informe file_url ou file_base64 (um dos dois), ou nenhum para receber um link de upload.');
+        const { held, check } = await freshCheck(await registry.get(instance), chat_id, check_new_since, force);
+        if (held) return held;
         if (!file_url && !file_base64) {
           if (!fileUpload) throw new Error('Envio por link de upload indisponível neste servidor.');
           const inst = await registry.get(instance);
@@ -1071,6 +1253,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
             chat: toChatId(chat_id),
             type,
             howTo: 'Mande o arquivo com POST nesse link (uso único). O envio para o WhatsApp acontece na hora e a resposta do curl confirma (sent, id).',
+            freshCheck: check,
             curl: `curl -sS -F file=@"CAMINHO/DO/${name}" "${uploadUrl}"`,
             curlRaw: `curl -sS --data-binary @"CAMINHO/DO/${name}" "${uploadUrl}?name=${encodeURIComponent(name)}"`,
           };
@@ -1091,7 +1274,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           file_name,
           reply_to_message_id,
         });
-        return sent(inst, r);
+        return sent(inst, r, check);
       }),
     );
 
@@ -1107,13 +1290,17 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           name: z.string().max(200).optional().describe('Nome do local'),
           address: z.string().max(300).optional(),
           instance: instanceParam,
+          check_new_since: checkParam,
+          force: forceParam,
         },
         annotations: WRITE,
       },
-      wrap(async ({ chat_id, latitude, longitude, name, address, instance }) => {
+      wrap(async ({ chat_id, latitude, longitude, name, address, instance, check_new_since, force }) => {
         const inst = await registry.get(instance);
+        const { held, check } = await freshCheck(inst, chat_id, check_new_since, force);
+        if (held) return held;
         const r = await inst.client.sendLocation(clean({ number: toChatId(chat_id), latitude, longitude, name, address }));
-        return sent(inst, r);
+        return sent(inst, r, check);
       }),
     );
 
@@ -1127,13 +1314,17 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           full_name: z.string().min(1).max(200),
           phone: z.string().describe('Telefone do contato com DDI'),
           instance: instanceParam,
+          check_new_since: checkParam,
+          force: forceParam,
         },
         annotations: WRITE,
       },
-      wrap(async ({ chat_id, full_name, phone, instance }) => {
+      wrap(async ({ chat_id, full_name, phone, instance, check_new_since, force }) => {
         const inst = await registry.get(instance);
+        const { held, check } = await freshCheck(inst, chat_id, check_new_since, force);
+        if (held) return held;
         const r = await inst.client.sendContact({ number: toChatId(chat_id), fullName: full_name, phoneNumber: String(phone).replace(/\D/g, '') });
-        return sent(inst, r);
+        return sent(inst, r, check);
       }),
     );
 
@@ -1157,10 +1348,12 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           list_button: z.string().max(20).optional().describe('Texto do botão que abre a lista (só para list), ex.: "Ver opções"'),
           multiple_answers: z.boolean().optional().describe('Enquete: permitir votar em mais de uma opção (padrão: não)'),
           instance: instanceParam,
+          check_new_since: checkParam,
+          force: forceParam,
         },
         annotations: WRITE,
       },
-      wrap(async ({ chat_id, type, text, options, footer, list_button, multiple_answers, instance }) => {
+      wrap(async ({ chat_id, type, text, options, footer, list_button, multiple_answers, instance, check_new_since, force }) => {
         if (type === 'button' && options.length > 3) throw new Error('Botões: no máximo 3 opções.');
         if (type === 'poll' && options.length < 2) throw new Error('Enquete: pelo menos 2 opções.');
         const slug = (t) =>
@@ -1176,6 +1369,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
             ? options
             : options.map((o) => (/^\[.*\]$/.test(o) || o.includes('|') ? o : `${o}|${slug(o)}`));
         const inst = await registry.get(instance);
+        const { held, check } = await freshCheck(inst, chat_id, check_new_since, force);
+        if (held) return held;
         const r = await inst.client.sendMenu(
           clean({
             number: toChatId(chat_id),
@@ -1187,7 +1382,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
             selectableCount: type === 'poll' ? (multiple_answers ? options.length : 1) : undefined,
           }),
         );
-        return sent(inst, r);
+        return sent(inst, r, check);
       }),
     );
 
@@ -1292,7 +1487,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         title: 'Enviar mensagem',
         description:
           'Envia uma mensagem de texto para um grupo ou contato do WhatsApp, pela instância indicada. Pode responder (citar) uma mensagem específica. ' +
-          'Mostre o texto ao usuário e confirme antes de enviar. Em grupos, "@5511999999999" no texto vira menção.',
+          'Mostre o texto ao usuário e confirme antes de enviar. Em grupos, "@5511999999999" no texto vira menção. ' +
+          'Antes de enviar confere sozinho se a pessoa mandou algo depois da última mensagem que você leu; se mandou, nada é enviado e volta held: true com as mensagens novas.',
         inputSchema: {
           chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
           text: z.string().min(1).max(4096).describe('Texto da mensagem (aceita *negrito*, _itálico_, ~riscado~)'),
@@ -1300,11 +1496,15 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           reply_to_message_id: z.string().optional().describe('Id da mensagem a ser respondida/citada'),
           mentions: z.string().optional().describe('Números para mencionar, separados por vírgula, ou "all" para todos do grupo'),
           typing_seconds: z.number().int().min(0).max(20).optional().describe('Mostra "digitando..." por alguns segundos antes de enviar'),
+          check_new_since: checkParam,
+          force: forceParam,
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
-      wrap(async ({ chat_id, text, instance, reply_to_message_id, mentions, typing_seconds }) => {
+      wrap(async ({ chat_id, text, instance, reply_to_message_id, mentions, typing_seconds, check_new_since, force }) => {
         const inst = await registry.get(instance);
+        const { held, check } = await freshCheck(inst, chat_id, check_new_since, force);
+        if (held) return held;
         const r = await inst.client.sendText(
           clean({
             number: toChatId(chat_id),
@@ -1315,7 +1515,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
             delay: typing_seconds ? typing_seconds * 1000 : undefined,
           }),
         );
-        return clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status });
+        return clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status, freshCheck: check });
       }),
     );
 
