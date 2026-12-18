@@ -3,7 +3,7 @@
 // - Cada convidado entra por um convite de uso único que o dono cria e pode revogar. No convite ele escolhe
 //   usuário e senha (guardada como hash scrypt). Nada de senha compartilhada.
 // - Cada convidado só enxerga as instâncias (números) atribuídas a ele. As instâncias de convidados somem da
-//   visão do dono nas ferramentas de mensagem (o dono continua vendo tudo nas ferramentas de admin).
+//   O dono (master) vê e age em todas as instâncias, inclusive as dos convidados.
 // Estado em DATA_DIR/users.json (volume persistente na Railway).
 import fs from 'node:fs';
 import path from 'node:path';
@@ -232,7 +232,7 @@ export function createUsers({ dataDir, publicUrl = '' }) {
   // Escopo de quem está usando o MCP: o que pode ver.
   function scopeFor(uid) {
     if (!uid || uid === OWNER_ID) {
-      return { uid: OWNER_ID, isOwner: true, user: null, canSee: (name) => !memberInstance(name) };
+      return { uid: OWNER_ID, isOwner: true, user: null, canSee: () => true }; // master: vê tudo
     }
     const u = d.users.find((x) => x.id === uid);
     const mine = () => (u?.instances || []).map(norm);

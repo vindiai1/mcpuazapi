@@ -69,7 +69,7 @@ export function registerAccountTools(server, { scope, users, instanceAdmin, regi
         description:
           'Cria um link de convite de uso único (vale "days" dias, padrão 7) para outra pessoa usar este MCP com o WhatsApp DELA. ' +
           'No link ela escolhe usuário e senha; com create_whatsapp=true (padrão) a página já cria um número (instância) para ela na uazapi e mostra o QR Code. ' +
-          'Ela só enxerga os números dela; os seus continuam só seus. Mostre o link ao usuário; mandar o link para alguém por mensagem precisa do ok dele.',
+          'Ela só enxerga os números dela; você (master) vê tudo, inclusive os dela. Mostre o link ao usuário; mandar o link para alguém por mensagem precisa do ok dele.',
         inputSchema: {
           name: z.string().min(2).max(80).describe('Nome do convidado (ex.: "Thulaif")'),
           days: z.number().int().min(1).max(30).default(7),
@@ -143,7 +143,7 @@ export function registerAccountTools(server, { scope, users, instanceAdmin, regi
         title: 'Dar um número (instância) a um convidado',
         description:
           'Atribui uma instância que já existe no servidor uazapi a um convidado. A partir daí só ele a vê nas ferramentas de mensagem ' +
-          '(ela some da sua visão). Confirme com o usuário antes, principalmente se for um número que ele usa.',
+          '(você, como master, continua vendo e usando). Confirme com o usuário antes, principalmente se for um número que ele usa.',
         inputSchema: { user: z.string(), instance: z.string().describe('Nome da instância (veja list_instances)') },
         annotations: WRITE,
       },
@@ -160,7 +160,7 @@ export function registerAccountTools(server, { scope, users, instanceAdmin, regi
       'unassign_instance',
       {
         title: 'Tirar um número de um convidado',
-        description: 'Desfaz a atribuição: o convidado deixa de ver a instância (ela volta a ser sua). Não desconecta nem apaga nada.',
+        description: 'Desfaz a atribuição: o convidado deixa de ver a instância. Não desconecta nem apaga nada.',
         inputSchema: { user: z.string(), instance: z.string() },
         annotations: WRITE,
       },

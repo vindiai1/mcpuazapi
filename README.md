@@ -133,7 +133,7 @@ O que cada um vê:
 - O convidado só vê as instâncias atribuídas a ele, em todas as ferramentas (conversas, grupos, envio, ligações, toques, estilos, alertas,
   respostas pendentes e base de conhecimento, que também é separada por pessoa). Gestão do servidor (`list_instances`, `create_instance`,
   `delete_instance`...), saldo do OpenRouter e convites ficam só com o dono.
-- O dono deixa de ver as instâncias dos convidados nas ferramentas de mensagem. Em `list_instances` elas aparecem com o campo `guest`.
+- O dono é master: vê e age em todas as instâncias, inclusive as dos convidados, e em todas as entradas de conhecimento. Em `list_instances` as dos convidados aparecem com o campo `guest`.
 
 Ferramentas do dono: `create_invite`, `list_users`, `revoke_user` (corta o acesso na hora), `reactivate_user`, `cancel_invite`,
 `reset_user_password` (link de senha nova), `assign_instance` / `unassign_instance` (dar ou tirar um número já existente).

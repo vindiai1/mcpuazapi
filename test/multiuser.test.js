@@ -177,15 +177,15 @@ test('convite, login do convidado, isolamento e revogação', async () => {
   const gGroups = await guest.call('list_groups', {});
   assert.deepEqual([...new Set(gGroups.groups.map((g) => g.instance))], ['convidado-amigo']);
   const oGroups = await owner.call('list_groups', {});
-  assert.deepEqual([...new Set(oGroups.groups.map((g) => g.instance))].sort(), ['denis paraguay', 'denis vindi']);
+  assert.deepEqual([...new Set(oGroups.groups.map((g) => g.instance))].sort(), ['convidado-amigo', 'denis paraguay', 'denis vindi'], 'master vê tudo');
   const denied = await guest.raw('send_message', { instance: 'denis vindi', chat_id: '5511999999999', text: 'oi', force: true });
   assert.ok(denied.isError && /não encontrada/.test(denied.content[0].text), 'convidado não usa número do dono');
-  const ownerDenied = await owner.raw('send_message', { instance: 'convidado-amigo', chat_id: '5511999999999', text: 'oi', force: true });
-  assert.ok(ownerDenied.isError, 'dono não manda mensagem pelo número do convidado');
   assert.equal(sent.length, 0);
   const mine = await guest.call('send_message', { chat_id: '5511999999999', text: 'oi', force: true });
   assert.equal(mine.instance, 'convidado-amigo');
   assert.equal(sent.at(-1).inst, 'convidado-amigo');
+  const asMaster = await owner.call('send_message', { instance: 'convidado-amigo', chat_id: '5511999999999', text: 'oi', force: true });
+  assert.equal(asMaster.instance, 'convidado-amigo', 'master age no número do convidado');
 
   const acct = await guest.call('my_account', {});
   assert.equal(acct.username, 'amigo');
@@ -202,7 +202,7 @@ test('convite, login do convidado, isolamento e revogação', async () => {
   await guest.call('save_knowledge', { title: 'Loja do amigo', match: ['*'], content: 'Horário: 9h às 18h, segunda a sábado.' });
   await owner.call('save_knowledge', { title: 'Vindi', match: ['vindi'], content: 'Sistemas sob medida com IA para empresas.' });
   assert.deepEqual((await guest.call('list_knowledge', {})).entries.map((e) => e.title), ['Loja do amigo']);
-  assert.deepEqual((await owner.call('list_knowledge', {})).entries.map((e) => e.title), ['Vindi']);
+  assert.deepEqual((await owner.call('list_knowledge', {})).entries.map((e) => e.title).sort(), ['Loja do amigo', 'Vindi'], 'master vê tudo');
 
   const users = await owner.call('list_users', {});
   assert.equal(users.users[0].username, 'amigo');

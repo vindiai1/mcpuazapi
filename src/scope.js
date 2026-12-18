@@ -53,7 +53,6 @@ export function scopedStore(store, scope) {
 
 export function scopedAlerts(alerts, scope) {
   if (!alerts) return alerts;
-  // Dono também é filtrado: alertas das instâncias dos convidados (ex.: queda do número deles) são deles.
   const byId = (id) => alerts.list({ status: 'all', limit: ALL }).find((a) => a.id === id);
   return {
     ...alerts,
@@ -70,7 +69,8 @@ export function scopedAlerts(alerts, scope) {
 // Base de conhecimento: cada entrada tem dono (owner = id do convidado; sem owner = do dono do servidor).
 export function scopedKnowledge(knowledge, scope, registry) {
   if (!knowledge) return knowledge;
-  const mine = (e) => Boolean(e) && (e.owner || 'owner') === scope.uid;
+  // Master (dono) vê e edita todas as entradas; convidado só as dele.
+  const mine = (e) => Boolean(e) && (scope.isOwner || (e.owner || 'owner') === scope.uid);
   return {
     ...knowledge,
     list: () => knowledge.list().filter(mine),
@@ -82,7 +82,8 @@ export function scopedKnowledge(knowledge, scope, registry) {
       if (args.id && !mine(knowledge.get(args.id))) throw new Error(`Não existe conhecimento com id "${args.id}".`);
       let instance = args.instance;
       if (instance) instance = (await registry.get(instance)).name; // só instâncias suas
-      return knowledge.save({ ...args, instance, owner: scope.isOwner ? undefined : scope.uid });
+      const prev = args.id ? knowledge.get(args.id) : null;
+      return knowledge.save({ ...args, instance, owner: scope.isOwner ? prev?.owner : scope.uid });
     },
     remove: (id) => (mine(knowledge.get(id)) ? knowledge.remove(id) : false),
   };
