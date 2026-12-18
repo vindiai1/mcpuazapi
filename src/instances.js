@@ -37,7 +37,7 @@ export function readState(r) {
   };
 }
 
-export function createInstanceAdmin({ config, registry, alerts }) {
+export function createInstanceAdmin({ config, registry, alerts, users = null }) {
   const baseUrl = config.uazapiUrl;
   const adminToken = config.uazapiAdminToken;
   const signer = createSigner(config.authSecret, config.loginPassword);
@@ -88,7 +88,8 @@ export function createInstanceAdmin({ config, registry, alerts }) {
     isBusiness: i.isBusiness || undefined,
     lastDisconnect: i.lastDisconnect || undefined,
     lastDisconnectReason: i.lastDisconnectReason || undefined,
-    usedByMessagingTools: !allowed.length || allowed.includes(String(i.name || '').toLowerCase()),
+    usedByMessagingTools: !allowed.length || allowed.includes(String(i.name || '').toLowerCase()) || Boolean(users?.isMemberInstance(i.name)),
+    guest: users?.ownerOf(i.name)?.username, // convidado dono deste número (só ele o vê nas ferramentas de mensagem)
   });
 
   // Acha uma instância pelo nome (exato, nome de perfil ou parte do nome).

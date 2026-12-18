@@ -5,6 +5,7 @@
 // - Refresh token
 import express from 'express';
 import { createSigner, pkceS256, randomId } from './tokens.js';
+import { OWNER_ID } from './users.js';
 
 const CODE_TTL = 300; // 5 min
 const SCOPE = 'whatsapp';
@@ -13,7 +14,7 @@ function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
 
-function loginPage({ params, error, clientName }) {
+function loginPage({ params, error, clientName, username }) {
   const hidden = Object.entries(params)
     .filter(([, v]) => v !== undefined && v !== null && v !== '')
     .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`)
@@ -31,7 +32,7 @@ function loginPage({ params, error, clientName }) {
     h1 { font-size:20px; margin:0 0 8px; }
     p { font-size:14px; color:#57606a; margin:0 0 20px; line-height:1.4; }
     label { display:block; font-size:14px; font-weight:600; margin-bottom:6px; }
-    input[type=password] { width:100%; box-sizing:border-box; padding:10px 12px; font-size:16px; border:1px solid #d0d7de; border-radius:8px; }
+    input[type=password], input[type=text] { width:100%; box-sizing:border-box; padding:10px 12px; font-size:16px; border:1px solid #d0d7de; border-radius:8px; }
     button { margin-top:16px; width:100%; padding:11px; font-size:16px; font-weight:600; color:#fff; background:#1a7f37; border:0; border-radius:8px; cursor:pointer; }
     .err { background:#ffebe9; color:#a40e26; padding:10px 12px; border-radius:8px; font-size:14px; margin-bottom:16px; }
   </style>
@@ -39,11 +40,13 @@ function loginPage({ params, error, clientName }) {
 <body>
   <main>
     <h1>Conectar WhatsApp (uazapi)</h1>
-    <p><strong>${escapeHtml(clientName || 'Um aplicativo')}</strong> quer acesso para ler e responder suas conversas e grupos do WhatsApp. Digite a senha de acesso para autorizar.</p>
+    <p><strong>${escapeHtml(clientName || 'Um aplicativo')}</strong> quer acesso para ler e responder suas conversas e grupos do WhatsApp. Entre com seu usuário e sua senha para autorizar.</p>
     ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     <form method="post" action="/authorize" autocomplete="off">
       ${hidden}
-      <label for="password">Senha</label>
+      <label for="username">Usuário</label>
+      <input id="username" name="username" type="text" autocapitalize="none" autocomplete="username" value="${escapeHtml(username || '')}" placeholder="quem recebeu convite">
+      <label for="password" style="margin-top:12px">Senha</label>
       <input id="password" name="password" type="password" required autofocus>
       <button type="submit">Autorizar</button>
     </form>
@@ -76,7 +79,7 @@ function createRateLimiter({ max = 10, windowMs = 15 * 60 * 1000 } = {}) {
   };
 }
 
-export function createOAuth(config) {
+export function createOAuth(config, users = null) {
   const signer = createSigner(config.authSecret, config.loginPassword);
   const limiter = createRateLimiter();
   const usedCodes = new Map(); // jti -> exp (impede reutilização do código)
@@ -84,6 +87,10 @@ export function createOAuth(config) {
     const now = Math.floor(Date.now() / 1000);
     for (const [jti, exp] of usedCodes) if (exp < now) usedCodes.delete(jti);
   }, 60_000).unref();
+
+  // Quem é o dono do token. Tokens antigos (sem uid) são do dono: o conector do Denis continua funcionando.
+  const userClaims = (c) => (c && c.uid && c.uid !== OWNER_ID ? { uid: c.uid, uv: c.uv ?? c.ver } : {});
+  const sessionValid = (c) => !c?.uid || c.uid === OWNER_ID || Boolean(users && users.sessionValid(c.uid, c.uv));
 
   const baseUrl = (req) => config.publicUrl || `${req.protocol}://${req.get('host')}`;
   const resourceUrl = (req) => `${baseUrl(req)}/mcp`;
@@ -224,29 +231,35 @@ export function createOAuth(config) {
     if (limiter.blocked(ip)) {
       return res.status(429).type('html').send(loginPage({ params, clientName: v.client.n, error: 'Muitas tentativas. Aguarde 15 minutos.' }));
     }
-    if (!signer.checkPassword(req.body.password)) {
+    // Sem usuário = dono (LOGIN_PASSWORD), como sempre foi. Com usuário = convidado (conta criada pelo convite).
+    const username = String(req.body.username || '').trim();
+    let who = null;
+    if (!username) who = signer.checkPassword(req.body.password) ? { id: OWNER_ID, ver: 0 } : null;
+    else who = users ? users.authenticate(username, req.body.password) : null;
+    if (!who) {
       limiter.fail(ip);
-      console.warn(`[oauth] senha incorreta (ip=${ip})`);
-      return res.status(401).type('html').send(loginPage({ params, clientName: v.client.n, error: 'Senha incorreta.' }));
+      console.warn(`[oauth] login recusado (ip=${ip}${username ? ', com usuário' : ''})`);
+      return res.status(401).type('html').send(loginPage({ params, clientName: v.client.n, username, error: username ? 'Usuário ou senha incorretos.' : 'Senha incorreta.' }));
     }
     limiter.clear(ip);
 
     const code = signer.sign(
       'code',
-      { cid: params.client_id, ru: params.redirect_uri, cc: params.code_challenge, res: params.resource, jti: randomId() },
+      { cid: params.client_id, ru: params.redirect_uri, cc: params.code_challenge, res: params.resource, jti: randomId(), ...userClaims({ uid: who.id, uv: who.ver }) },
       CODE_TTL,
     );
     const u = new URL(params.redirect_uri);
     u.searchParams.set('code', code);
     if (params.state) u.searchParams.set('state', params.state);
-    console.log(`[oauth] autorização concedida para "${v.client.n || 'cliente'}"`);
+    console.log(`[oauth] autorização concedida para "${v.client.n || 'cliente'}"${who.id === OWNER_ID ? '' : ` (convidado ${username.toLowerCase()})`}`);
     res.redirect(302, u.toString());
   });
 
-  function issueTokens(req, clientId, resource) {
+  function issueTokens(req, clientId, resource, claims) {
     const aud = resource || resourceUrl(req);
-    const accessToken = signer.sign('access', { cid: clientId.slice(0, 32), aud, scope: SCOPE }, config.accessTokenTtl);
-    const refreshToken = signer.sign('refresh', { cid: clientId, aud, jti: randomId() }, config.refreshTokenTtl);
+    const who = userClaims(claims);
+    const accessToken = signer.sign('access', { cid: clientId.slice(0, 32), aud, scope: SCOPE, ...who }, config.accessTokenTtl);
+    const refreshToken = signer.sign('refresh', { cid: clientId, aud, jti: randomId(), ...who }, config.refreshTokenTtl);
     return {
       access_token: accessToken,
       token_type: 'Bearer',
@@ -267,14 +280,16 @@ export function createOAuth(config) {
       if (!body.code_verifier || pkceS256(body.code_verifier) !== code.cc) {
         return oauthError(res, 400, 'invalid_grant', 'code_verifier inválido');
       }
+      if (!sessionValid(code)) return oauthError(res, 400, 'invalid_grant', 'Acesso revogado');
       usedCodes.set(code.jti, code.exp);
-      return res.set('Cache-Control', 'no-store').json(issueTokens(req, code.cid, code.res));
+      return res.set('Cache-Control', 'no-store').json(issueTokens(req, code.cid, code.res, code));
     }
     if (body.grant_type === 'refresh_token') {
       const rt = signer.verify('refresh', body.refresh_token);
       if (!rt) return oauthError(res, 400, 'invalid_grant', 'Refresh token inválido ou expirado');
       if (body.client_id && body.client_id !== rt.cid) return oauthError(res, 400, 'invalid_grant', 'client_id não confere');
-      return res.set('Cache-Control', 'no-store').json(issueTokens(req, rt.cid, rt.aud));
+      if (!sessionValid(rt)) return oauthError(res, 400, 'invalid_grant', 'Acesso revogado ou senha trocada. Conecte de novo.');
+      return res.set('Cache-Control', 'no-store').json(issueTokens(req, rt.cid, rt.aud, rt));
     }
     return oauthError(res, 400, 'unsupported_grant_type', 'Use authorization_code ou refresh_token');
   });
@@ -283,7 +298,8 @@ export function createOAuth(config) {
   function requireBearer(req, res, next) {
     const header = req.get('authorization') || '';
     const match = header.match(/^Bearer\s+(.+)$/i);
-    const token = match ? signer.verify('access', match[1].trim()) : null;
+    let token = match ? signer.verify('access', match[1].trim()) : null;
+    if (token && !sessionValid(token)) token = null; // convidado revogado: corta na hora
     if (!token) {
       const metadataUrl = `${baseUrl(req)}/.well-known/oauth-protected-resource`;
       res.set(
@@ -292,7 +308,7 @@ export function createOAuth(config) {
       );
       return res.status(401).json({ error: 'unauthorized', error_description: 'Token de acesso ausente ou inválido' });
     }
-    req.auth = token;
+    req.auth = { ...token, uid: token.uid || OWNER_ID };
     next();
   }
 

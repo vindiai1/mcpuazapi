@@ -19,15 +19,22 @@ import { createInstanceAdmin } from './instances.js';
 import { createCalls } from './calls.js';
 import { createNudges } from './nudge.js';
 import { toChatId } from './tools.js';
+import { createUsers, createInviteRouter } from './users.js';
+import { scopedRegistry, scopedStore, scopedAlerts, scopedKnowledge, scopedStyles, scopedCalls, scopedNudges, scopedMonitor } from './scope.js';
+import { registerAccountTools, connectMemberWhatsApp } from './account-tools.js';
 
 const config = loadConfig();
+// Convidados (multiusuário): cada um só vê os números dele. O dono entra com LOGIN_PASSWORD, como antes.
+const users = createUsers({ dataDir: config.dataDir, publicUrl: config.publicUrl });
 const registry = createInstanceRegistry({
   baseUrl: config.uazapiUrl,
   adminToken: config.uazapiAdminToken,
   instanceToken: config.uazapiToken,
   allowedNames: config.uazapiInstances,
+  extraAllowed: (name) => users.isMemberInstance(name),
 });
-const { router: oauthRouter, requireBearer } = createOAuth(config);
+users.onChange(() => registry.all({ refresh: true }).catch(() => {}));
+const { router: oauthRouter, requireBearer } = createOAuth(config, users);
 const store = createStore(config.dataDir);
 const suggest = createSuggester({
   apiKey: config.openrouterApiKey,
@@ -43,6 +50,7 @@ const vision = config.readImages
   : null;
 const knowledge = createKnowledge(config.dataDir);
 knowledge.loadFromEnv();
+knowledge.setOwnerResolver((instance) => users.ownerOf(instance)?.id || 'owner');
 const alerts = createAlerts(config.dataDir);
 const relay = createRelay({
   spec: config.relayRules,
@@ -67,7 +75,7 @@ const credits = createCreditsChecker({
   apiKey: config.openrouterApiKey,
   baseUrl: config.openrouterBaseUrl,
 });
-const instanceAdmin = createInstanceAdmin({ config, registry, alerts });
+const instanceAdmin = createInstanceAdmin({ config, registry, alerts, users });
 // Aviso opcional por WhatsApp quando uma instância cai (INSTANCE_ALERT_NOTIFY="instância|número").
 instanceAdmin.setNotifier(async ({ instance, number }, text) => {
   const inst = await registry.get(instance);
@@ -110,11 +118,40 @@ app.use(audioUpload.router);
 app.use(instanceAdmin.router);
 app.use(calls.router);
 if (fileUpload) app.use(fileUpload.router);
+app.use(
+  createInviteRouter({
+    users,
+    publicUrl: config.publicUrl,
+    // Ao aceitar o convite, já cria o número do convidado e manda para a página do QR Code.
+    onAccepted: async ({ user }) => connectMemberWhatsApp({ users, instanceAdmin, registry, userId: user.id, linkMinutes: 120 }),
+  }),
+);
 app.use(oauthRouter);
 
 // Endpoint MCP (Streamable HTTP, modo sem sessão: um servidor por requisição).
 app.post('/mcp', requireBearer, express.json({ limit: '30mb' }), async (req, res) => {
-  const server = createMcpServer({ registry, allowSend: config.allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits, instanceAdmin, calls, nudges });
+  const scope = users.scopeFor(req.auth?.uid);
+  if (!scope.isOwner && !scope.user) return res.status(401).json({ error: 'unauthorized', error_description: 'Conta não encontrada' });
+  const reg = scopedRegistry(registry, scope);
+  const server = createMcpServer({
+    registry: reg,
+    allowSend: config.allowSend,
+    store: scopedStore(store, scope),
+    monitor: scopedMonitor(monitor, scope),
+    transcriber,
+    vision,
+    knowledge: scopedKnowledge(knowledge, scope, reg),
+    alerts: scopedAlerts(alerts, scope),
+    styles: scopedStyles(styles, scope),
+    audioUpload,
+    fileUpload,
+    // Saldo do OpenRouter e gestão do servidor uazapi: só o dono.
+    credits: scope.isOwner ? credits : null,
+    instanceAdmin: scope.isOwner ? instanceAdmin : null,
+    calls: scopedCalls(calls, scope),
+    nudges: scopedNudges(nudges, scope),
+  });
+  registerAccountTools(server, { scope, users, instanceAdmin, registry: reg });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
     transport.close();
