@@ -552,7 +552,7 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
       transcription: transcriber ? transcriber.info() : { enabled: false, note: 'defina OPENROUTER_API_KEY (e TRANSCRIBE_AUDIO diferente de false)' },
       images: vision ? vision.info() : { enabled: false, note: 'defina OPENROUTER_API_KEY (e READ_IMAGES diferente de false)' },
       paymentAlerts: alerts ? alerts.counts() : undefined,
-      knowledgeEntries: knowledge ? knowledge.list().map((e) => `${e.title} (${e.match.join(', ')}${e.instance ? ` @${e.instance}` : ''})`) : [],
+      knowledgeEntries: knowledge ? knowledge.list().filter((e) => !e.owner).map((e) => `${e.title} (${e.match.join(', ')}${e.instance ? ` @${e.instance}` : ''})`) : [],
       relay: relay?.enabled ? relay.status() : undefined,
       debounceSeconds: config.debounceSeconds,
       rules: rules.map((r) => ({ instance: r.instance, scope: describeRule(r) })),

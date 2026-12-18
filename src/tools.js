@@ -1245,7 +1245,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
         },
         wrap(async (args) => {
-          const e = knowledge.save(args);
+          const e = await knowledge.save(args);
           return { saved: true, id: e.id, title: e.title, match: e.match };
         }),
       );

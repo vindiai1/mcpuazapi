@@ -251,10 +251,28 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000, minGapM
   };
 }
 
+const normName = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+
+// Resolve uma instância pelo nome (exato ou parcial) dentro de uma lista. Se só houver uma, ela é o padrão.
+export function pickInstance(list, name, emptyMessage = 'Nenhuma instância da uazapi disponível.') {
+  if (!list.length) throw new Error(emptyMessage);
+  if (!name) {
+    if (list.length === 1) return list[0];
+    throw new Error(`Informe o parâmetro "instance". Instâncias disponíveis: ${list.map((i) => i.name).join(', ')}`);
+  }
+  const q = normName(name);
+  const exact = list.find((i) => normName(i.name) === q || normName(i.profileName) === q);
+  if (exact) return exact;
+  const partial = list.filter((i) => normName(i.name).includes(q) || normName(i.profileName).includes(q));
+  if (partial.length === 1) return partial[0];
+  throw new Error(`Instância "${name}" ${partial.length ? 'ambígua' : 'não encontrada'}. Disponíveis: ${list.map((i) => i.name).join(', ')}`);
+}
+
 // Registro de instâncias. Com admin token, lista as instâncias do servidor
 // (GET /instance/all) e cria um cliente para cada uma usando o token dela.
 // O admin token só é usado para essa listagem e nunca sai do servidor.
-export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, allowedNames = [], cacheMs = 60_000 }) {
+// extraAllowed(name): libera também instâncias fora de UAZAPI_INSTANCES (as atribuídas a convidados).
+export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, allowedNames = [], extraAllowed = null, cacheMs = 60_000 }) {
   const allowed = allowedNames.map((n) => n.toLowerCase());
   let cache = null;
   let cacheAt = 0;
@@ -273,7 +291,7 @@ export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, all
       const items = Array.isArray(data) ? data : data?.instances || [];
       for (const inst of items) {
         if (!inst?.token) continue;
-        if (allowed.length && !allowed.includes(String(inst.name || '').toLowerCase())) continue;
+        if (allowed.length && !allowed.includes(String(inst.name || '').toLowerCase()) && !(extraAllowed && extraAllowed(inst.name))) continue;
         list.push({
           name: inst.name || inst.id,
           profileName: inst.profileName,
@@ -314,24 +332,8 @@ export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, all
     return cache;
   }
 
-  const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
-
-  // Resolve uma instância pelo nome (exato ou parcial). Se só houver uma, ela é o padrão.
   async function get(name) {
-    const list = await all();
-    if (!list.length) throw new Error('Nenhuma instância da uazapi disponível.');
-    if (!name) {
-      if (list.length === 1) return list[0];
-      throw new Error(`Informe o parâmetro "instance". Instâncias disponíveis: ${list.map((i) => i.name).join(', ')}`);
-    }
-    const q = norm(name);
-    const exact = list.find((i) => norm(i.name) === q || norm(i.profileName) === q);
-    if (exact) return exact;
-    const partial = list.filter((i) => norm(i.name).includes(q) || norm(i.profileName).includes(q));
-    if (partial.length === 1) return partial[0];
-    throw new Error(
-      `Instância "${name}" ${partial.length ? 'ambígua' : 'não encontrada'}. Disponíveis: ${list.map((i) => i.name).join(', ')}`,
-    );
+    return pickInstance(await all(), name);
   }
 
   // Lista de instâncias a consultar: a pedida, ou todas.

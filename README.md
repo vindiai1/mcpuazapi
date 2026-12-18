@@ -118,6 +118,31 @@ O link `/connect/<token>` é assinado, vale só para aquela instância e expira 
   e, depois do último toque sem atender, espera mais 5 min (`final_wait_minutes`) antes da mensagem final citando a mesma mensagem. Para se a pessoa responder. `list_nudges`
   acompanha e `cancel_nudge` para. Estado em `DATA_DIR/nudges.json` (retoma depois de reiniciar).
 
+## Convidados (multiusuário)
+
+O dono do servidor pode dar acesso a outras pessoas, cada uma com o WhatsApp dela. Ninguém compartilha senha.
+
+1. O dono pede ao Claude `create_invite` com o nome da pessoa. Sai um link de uso único (vale 7 dias, até 30).
+2. A pessoa abre o link, escolhe usuário e senha (guardada só como hash scrypt em `DATA_DIR/users.json`).
+   Com `create_whatsapp` ligado (padrão), a página já cria um número para ela na uazapi (`convidado-<usuário>`) e abre a página do QR Code.
+3. No Claude dela: Configurações > Conectores > Adicionar conector personalizado, com o endereço `/mcp` deste servidor.
+   Na tela de login ela preenche **usuário** e senha. O dono continua entrando só com a senha (`LOGIN_PASSWORD`), com o usuário em branco.
+4. Se o número cair, ela mesma pede `connect_my_whatsapp` e recebe o QR Code de novo.
+
+O que cada um vê:
+- O convidado só vê as instâncias atribuídas a ele, em todas as ferramentas (conversas, grupos, envio, ligações, toques, estilos, alertas,
+  respostas pendentes e base de conhecimento, que também é separada por pessoa). Gestão do servidor (`list_instances`, `create_instance`,
+  `delete_instance`...), saldo do OpenRouter e convites ficam só com o dono.
+- O dono deixa de ver as instâncias dos convidados nas ferramentas de mensagem. Em `list_instances` elas aparecem com o campo `guest`.
+
+Ferramentas do dono: `create_invite`, `list_users`, `revoke_user` (corta o acesso na hora), `reactivate_user`, `cancel_invite`,
+`reset_user_password` (link de senha nova), `assign_instance` / `unassign_instance` (dar ou tirar um número já existente).
+Ferramentas do convidado: `my_account`, `connect_my_whatsapp`.
+
+Observações: transcrição de áudio, leitura de imagem e estilo dos convidados usam a mesma `OPENROUTER_API_KEY` do servidor.
+Sugestões automáticas (monitoramento) só valem para os números listados em `MONITOR_RULES`.
+Trocar `AUTH_SECRET` ou `LOGIN_PASSWORD` derruba as sessões de todos, convidados inclusive (as contas continuam).
+
 ## Segurança
 
 - **Nenhum segredo fica no código.** Tudo vem de variáveis de ambiente (veja `.env.example`).

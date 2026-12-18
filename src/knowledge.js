@@ -31,15 +31,21 @@ export function createKnowledge(dataDir) {
   const f = jsonFile(dataDir, 'knowledge.json', []);
   const MAX_CONTEXT = 24000;
 
+  // Dono da instância ('owner' = dono do servidor; senão o id do convidado). Entradas sem owner são do dono do servidor.
+  let ownerOfInstance = () => 'owner';
   const applies = (e, { instance, chatId, chatName }) => {
     if (e.instance && norm(e.instance) !== norm(instance)) return false;
+    if ((e.owner || 'owner') !== (ownerOfInstance(instance) || 'owner')) return false;
     return (e.match || []).some((t) => t === '*' || t === chatId || (norm(t) && norm(chatName).includes(norm(t))));
   };
 
   return {
     list: () => f.get().map(({ content, ...rest }) => ({ ...rest, chars: content.length })),
     get: (id) => f.get().find((e) => e.id === id) || null,
-    save({ id, title, match, instance, content }) {
+    setOwnerResolver(fn) {
+      ownerOfInstance = fn;
+    },
+    save({ id, title, match, instance, content, owner }) {
       const items = f.get();
       const terms = (Array.isArray(match) ? match : String(match || '').split(',')).map((t) => t.trim()).filter(Boolean);
       if (!terms.length) throw new Error('Informe pelo menos um termo em "match" (parte do nome do grupo/conversa, id da conversa ou "*").');
@@ -48,7 +54,7 @@ export function createKnowledge(dataDir) {
       if (id && !item) throw new Error(`Não existe conhecimento com id "${id}".`);
       if (item) Object.assign(item, { title, match: terms, instance: instance || undefined, content, updatedAt: now });
       else {
-        item = { id: crypto.randomBytes(4).toString('hex'), title, match: terms, instance: instance || undefined, content, updatedAt: now };
+        item = { id: crypto.randomBytes(4).toString('hex'), title, match: terms, instance: instance || undefined, content, updatedAt: now, ...(owner ? { owner } : {}) };
         items.push(item);
       }
       f.set(items);
