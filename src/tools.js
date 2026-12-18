@@ -157,6 +157,57 @@ export function sendCheckStats() {
   return { ...rest, avgMs: timed > 0 ? Math.round(totalMs / timed) : undefined, timeoutMs: CHECK_TIMEOUT_MS, chatsWithReference: seenByChat.size };
 }
 
+// ---- Esperar a resposta (wait_for_reply) ----
+// O webhook acorda quem está esperando numa conversa assim que chega mensagem nova; sem webhook, a espera consulta
+// a uazapi a cada WAIT_POLL_MS. Fica no nível do módulo porque cada chamada MCP cria um servidor novo.
+const WAIT_POLL_MS = Number(process.env.WAIT_POLL_MS || 2500);
+const WAIT_MAX_SECONDS = Number(process.env.WAIT_MAX_SECONDS || 280);
+const waiters = new Map(); // "instância|chat" -> Set<() => void>
+const lastSentByChat = new Map(); // "instância|chat" -> ms do último envio pelo MCP
+const waitStats = { waits: 0, replied: 0, timedOut: 0, cancelled: 0, wakeups: 0, active: 0, lastAt: undefined };
+const chatKeys = (instName, chatid) => {
+  const keys = [`${instName}|${chatid}`];
+  const user = String(chatid || '').split('@')[0];
+  if (user) keys.push(`${instName}|${user}`); // número ou LID sem o sufixo, para casar @s.whatsapp.net com @lid
+  return keys;
+};
+// Chamado pelo webhook (monitor) para cada mensagem que chega, de qualquer conversa da instância.
+export function notifyChatMessage(instName, chatid, m) {
+  const ids = [chatid, m?.sender, m?.sender_pn, m?.sender_lid, m?.chatid].filter((v) => typeof v === 'string' && v);
+  const keys = new Set(ids.flatMap((id) => chatKeys(instName, id)));
+  for (const k of keys) {
+    const set = waiters.get(k);
+    if (!set) continue;
+    waitStats.wakeups++;
+    for (const wake of [...set]) wake();
+  }
+}
+function addWaiter(keys, wake) {
+  for (const k of keys) {
+    if (!waiters.has(k)) waiters.set(k, new Set());
+    waiters.get(k).add(wake);
+  }
+  return () => {
+    for (const k of keys) {
+      const set = waiters.get(k);
+      set?.delete(wake);
+      if (set && !set.size) waiters.delete(k);
+    }
+  };
+}
+const sentIds = new Set(); // ids das mensagens enviadas pelo MCP (para distinguir de respostas de Denis pelo celular)
+function markSent(instName, chatid, id) {
+  if (id) {
+    sentIds.add(String(id));
+    if (sentIds.size > 5000) sentIds.delete(sentIds.values().next().value);
+  }
+  lastSentByChat.set(`${instName}|${chatid}`, Date.now());
+  if (lastSentByChat.size > 2000) lastSentByChat.delete(lastSentByChat.keys().next().value);
+}
+export function waitReplyStats() {
+  return { ...waitStats, pollMs: WAIT_POLL_MS, maxSeconds: WAIT_MAX_SECONDS };
+}
+
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
 const instanceParam = z
@@ -605,6 +656,232 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
   );
 
   server.registerTool(
+    'wait_for_reply',
+    {
+      title: 'Esperar a resposta da pessoa',
+      description:
+        'Numa conversa ao vivo: depois de enviar, espera a outra pessoa responder e devolve o que ela mandou assim que ela parar de escrever. ' +
+        'Fica esperando até chegar mensagem nova da outra pessoa (o webhook acorda na hora; sem webhook, confere a cada poucos segundos) e, depois da ' +
+        'primeira, espera "quiet_seconds" sem mensagem nova (padrão 20 s) para pegar as que vêm em seguida. Devolve as mensagens novas já lidas ' +
+        '(áudio transcrito, imagem descrita, PDF lido), o latestId para responder citando e conta como lidas para a checagem antes de enviar. ' +
+        'Não envia nada. Se ninguém responder até timeout_seconds, volta replied: false; chame de novo para continuar esperando. ' +
+        'Se Denis responder pelo celular no meio, para e avisa (youReplied).',
+      inputSchema: {
+        chat_id: z.string().describe('Id do grupo (…@g.us) ou do contato (número com DDI ou …@s.whatsapp.net)'),
+        instance: instanceParam,
+        since: z
+          .string()
+          .optional()
+          .describe('Opcional. Esperar mensagens depois deste ponto: id de mensagem ou data/hora ISO. Padrão: a última mensagem que você leu desta conversa (ou o seu último envio).'),
+        quiet_seconds: z.number().int().min(3).max(120).default(20).describe('Segundos sem mensagem nova, depois da primeira, para considerar que a pessoa terminou'),
+        timeout_seconds: z
+          .number()
+          .int()
+          .min(5)
+          .max(600)
+          .default(120)
+          .describe(`Tempo máximo de espera nesta chamada (limitado a ${WAIT_MAX_SECONDS} s). Sem resposta até lá, volta replied: false.`),
+        keep_watching_minutes: z
+          .number()
+          .int()
+          .min(0)
+          .max(720)
+          .default(30)
+          .describe(
+            'Se ninguém responder até o timeout: por quantos minutos o servidor continua de olho nesta conversa e, quando a resposta chegar, já deixa uma sugestão pendente (list_pending_replies) depois de quiet_seconds. 0 = não continuar. Só nas instâncias com monitoramento.',
+          ),
+        transcribe_audio: z.boolean().default(true).describe('Transcrever os áudios que chegarem'),
+        read_images: z.boolean().default(true).describe('Ler as imagens que chegarem'),
+        read_documents: z.boolean().default(true).describe('Ler os PDFs que chegarem'),
+      },
+      annotations: READ,
+    },
+    async (args, extra) => {
+      try {
+        return ok(await waitForReply(args, extra?.signal));
+      } catch (err) {
+        console.error('[espera] erro:', err?.message || err);
+        return fail(err);
+      }
+    },
+  );
+
+  async function waitForReply({ chat_id, instance, since, quiet_seconds, timeout_seconds, keep_watching_minutes, transcribe_audio, read_images, read_documents }, signal) {
+    const inst = await registry.get(instance);
+    const chatid = toChatId(chat_id);
+    const key = `${inst.name}|${chatid}`;
+    const started = Date.now();
+    const timeoutMs = Math.min(timeout_seconds, WAIT_MAX_SECONDS) * 1000;
+    const quietMs = quiet_seconds * 1000;
+    const fetchRecent = async (limit = 30) => {
+      const r = await inst.client.findMessages({ chatid, limit, offset: 0, timeoutMs: 8000 });
+      return (r?.messages || []).slice().sort((a, b) => tsOf(a) - tsOf(b));
+    };
+
+    // Ponto de partida: hora da mensagem de referência (ou do último envio, ou agora).
+    const seen = seenByChat.get(key);
+    const sentAt = lastSentByChat.get(key);
+    let refTime;
+    let refId;
+    let reference;
+    const parsed = since ? parseSince(since) : seen?.id ? { id: seen.id } : null;
+    if (parsed?.time) {
+      refTime = parsed.time;
+      reference = since;
+    } else if (parsed?.id) {
+      refId = parsed.id;
+      reference = parsed.id;
+      const recent = await fetchRecent(60);
+      const hit = recent.find((m) => idMatches(m, refId));
+      refTime = hit ? tsOf(hit) : !since && seen?.time ? seen.time : undefined;
+      if (refTime === undefined) throw new Error(`Mensagem de referência "${since}" não encontrada nas últimas 60 da conversa. Passe uma data/hora ISO em "since".`);
+    } else {
+      refTime = sentAt ? sentAt - 2000 : Date.now() - 2000;
+      reference = new Date(refTime).toISOString();
+    }
+
+    waitStats.waits++;
+    waitStats.active++;
+    waitStats.lastAt = new Date().toISOString();
+    let wake = () => {};
+    let woken = false; // chegou aviso do webhook enquanto consultava: não dorme na próxima volta
+    const unsubscribe = addWaiter(chatKeys(inst.name, chatid), () => {
+      woken = true;
+      wake();
+    });
+    const sleep = (ms) =>
+      new Promise((resolve) => {
+        if (woken) {
+          woken = false;
+          return resolve();
+        }
+        const t = setTimeout(done, ms);
+        function done() {
+          woken = false;
+          clearTimeout(t);
+          wake = () => {};
+          signal?.removeEventListener?.('abort', done);
+          resolve();
+        }
+        wake = done;
+        signal?.addEventListener?.('abort', done, { once: true });
+      });
+
+    let incoming = [];
+    let lastSig = '';
+    let lastChangeAt = 0;
+    let youReplied = null;
+    let outcome = 'timeout';
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          outcome = 'cancelled';
+          break;
+        }
+        let raw;
+        try {
+          raw = await fetchRecent(30);
+        } catch (err) {
+          console.warn(`[espera] ${inst.name} ${chatid}: consulta falhou (${err.message}); tentando de novo`);
+          raw = null;
+        }
+        if (raw) {
+          const after = raw.filter((m) => tsOf(m) > refTime && !(refId && idMatches(m, refId)));
+          incoming = after.filter((m) => !m.fromMe && !/reaction/i.test(String(m.messageType || '')));
+          const sig = incoming.map((m) => m.messageid || m.id).join(',');
+          if (sig && sig !== lastSig) {
+            lastSig = sig;
+            lastChangeAt = Date.now();
+          }
+          if (incoming.length) {
+            const firstTs = tsOf(incoming[0]);
+            youReplied = after.find(
+              (m) => m.fromMe && tsOf(m) >= firstTs && !m.wasSentByApi && !sentIds.has(String(m.messageid || m.id)) && !/reaction/i.test(String(m.messageType || '')),
+            );
+            if (youReplied) {
+              outcome = 'youReplied';
+              break;
+            }
+            if (Date.now() - lastChangeAt >= quietMs) {
+              outcome = 'replied';
+              break;
+            }
+          }
+        }
+        const left = started + timeoutMs - Date.now();
+        if (left <= 0) break;
+        const untilQuiet = incoming.length ? lastChangeAt + quietMs - Date.now() : Infinity;
+        await sleep(Math.max(250, Math.min(WAIT_POLL_MS, left, untilQuiet)));
+      }
+    } finally {
+      unsubscribe();
+      waitStats.active--;
+    }
+
+    const waitedSeconds = Math.round((Date.now() - started) / 1000);
+    if (outcome === 'cancelled') waitStats.cancelled++;
+    if (!incoming.length) {
+      if (outcome !== 'cancelled') waitStats.timedOut++;
+      let watching;
+      if (outcome === 'timeout' && keep_watching_minutes > 0 && monitor?.watch) {
+        watching = monitor.watch(inst.name, chatid, keep_watching_minutes, quiet_seconds);
+      }
+      return clean({
+        replied: false,
+        timedOut: outcome === 'timeout' || undefined,
+        cancelled: outcome === 'cancelled' || undefined,
+        instance: inst.name,
+        chat: chatid,
+        since: reference,
+        waitedSeconds,
+        keepWatching: watching || undefined,
+        note:
+          outcome === 'cancelled'
+            ? 'Espera cancelada.'
+            : 'Ninguém respondeu ainda. Para continuar esperando, chame wait_for_reply de novo (mesmo chat). ' +
+              (watching?.until
+                ? `O servidor continua de olho até ${fmtTime(watching.until)}: se a pessoa responder, a sugestão aparece em list_pending_replies.`
+                : ''),
+      });
+    }
+
+    waitStats.replied++;
+    const msgs = incoming.slice(-15);
+    const [transcripts, images, docs] = await Promise.all([
+      transcribe_audio && transcriber ? transcriber.transcribeAll(inst, msgs, 10).catch(() => new Map()) : new Map(),
+      read_images && vision ? vision.describeAll(inst, msgs, 5, (m) => messageText(m) || '').catch(() => new Map()) : new Map(),
+      read_documents && vision ? vision.readDocuments(inst, msgs, 3, (m) => messageText(m) || '').catch(() => new Map()) : new Map(),
+    ]);
+    const newMessages = msgs.map((m) => {
+      const id = m.messageid || m.id;
+      const f = formatMessage(m, transcripts.get(id), images.get(id), docs.get(id));
+      delete f.chat;
+      delete f.status;
+      return f;
+    });
+    markSeen(inst.name, chatid, youReplied || msgs.at(-1)); // conta como lidas para a checagem antes de enviar
+    monitor?.unwatch?.(inst.name, chatid);
+    const stillArriving = outcome === 'timeout' && Date.now() - lastChangeAt < quietMs;
+    return clean({
+      replied: true,
+      instance: inst.name,
+      chat: chatid,
+      newMessageCount: incoming.length,
+      newMessages,
+      latestId: newMessages.at(-1)?.id,
+      waitedSeconds,
+      quietSeconds: quiet_seconds,
+      stillArriving: stillArriving || undefined,
+      youReplied: youReplied ? formatMessage(youReplied) : undefined,
+      note: youReplied
+        ? 'Denis respondeu pelo celular no meio da espera: não responda por cima; mostre o que chegou e o que ele mandou.'
+        : stillArriving
+          ? 'A pessoa ainda estava mandando mensagens quando o tempo acabou: chame wait_for_reply de novo (since = latestId) antes de responder.'
+          : 'A pessoa terminou de escrever. Leia tudo (áudio, imagem, PDF), veja se muda a resposta planejada e responda citando o latestId.',
+    });
+  }
+
+  server.registerTool(
     'fetch_history',
     {
       title: 'Buscar histórico antigo',
@@ -785,7 +1062,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         inputSchema: {},
         annotations: READ,
       },
-      wrap(async () => ({ ...monitor.status(), sendCheck: clean(sendCheckStats()) })),
+      wrap(async () => ({ ...monitor.status(), sendCheck: clean(sendCheckStats()), waitForReply: clean(waitReplyStats()) })),
     );
 
     server.registerTool(
@@ -998,6 +1275,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
             const r = await inst.client.sendText(
               clean({ number: item.chatId, text: finalText, replyid: quote_last_message ? item.lastMessageId : undefined, linkPreview: true }),
             );
+            markSent(item.instance, item.chatId, r?.messageid || r?.id);
             store.update(id, { status: 'sent', sentText: finalText, edited: Boolean(text), sentMessageId: r?.messageid || r?.id, decidedAt: new Date().toISOString() });
             return clean({ sent: true, id, instance: item.instance, chat: item.chatName || item.chatId, text: finalText, edited: Boolean(text) || undefined, freshCheck: check });
           } catch (err) {
@@ -1162,8 +1440,10 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
 
   if (allowSend) {
     const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
-    const sent = (inst, r, check) =>
-      clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status, freshCheck: check });
+    const sent = (inst, r, check) => {
+      if (r?.chatid) markSent(inst.name, r.chatid, r?.messageid || r?.id);
+      return clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status, freshCheck: check });
+    };
 
     server.registerTool(
       'edit_message',
@@ -1515,6 +1795,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
             delay: typing_seconds ? typing_seconds * 1000 : undefined,
           }),
         );
+        markSent(inst.name, toChatId(chat_id), r?.messageid || r?.id);
         return clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status, freshCheck: check });
       }),
     );

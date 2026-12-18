@@ -42,6 +42,7 @@ O admin token é usado apenas para `GET /instance/all` e nunca sai do servidor.
 | `check_numbers` | Verifica se números têm WhatsApp |
 | `list_labels` | Etiquetas do WhatsApp Business |
 | `get_style` / `learn_style` / `save_style` | Jeito de escrever de Denis em cada número, usado nas sugestões |
+| `wait_for_reply` | Numa conversa ao vivo, espera a pessoa responder e devolve o que ela mandou assim que ela para de escrever (pausa de 20 s por padrão) |
 
 `send_message` também aceita `typing_seconds` para mostrar "digitando..." antes de enviar. `send_media` aceita `file_url` ou `file_base64` (com `mime_type`), para mandar um arquivo gerado na hora sem link público.
 
@@ -269,3 +270,21 @@ denis paraguay|pedido|pedido,invoice,@documento|movimenta,pagamento||15
 ```
 
 O formato antigo de 4 campos (`instância|grupos|gatilhos|minutos`, tudo em todos) continua aceito.
+
+## Esperar a resposta (`wait_for_reply`)
+
+Para conversas ao vivo: depois de enviar, o Claude chama `wait_for_reply` na mesma conversa. A ferramenta
+fica esperando a outra pessoa responder (o webhook de mensagens acorda a espera na hora; sem webhook, ela
+consulta a uazapi a cada `WAIT_POLL_MS`, padrão 2500 ms). Depois da primeira mensagem, espera `quiet_seconds`
+(padrão 20 s) sem nada novo, para pegar as mensagens que vêm em seguida, e devolve tudo já lido (áudio
+transcrito, imagem descrita, PDF lido) com o `latestId` para responder citando. Conta como lido para a
+checagem antes de enviar. Nada é enviado.
+
+- Ponto de partida: `since` (id ou data/hora); senão a última mensagem lida da conversa; senão o último envio.
+- Tempo máximo por chamada: `timeout_seconds` (padrão 120, limitado a `WAIT_MAX_SECONDS`, padrão 280).
+  Sem resposta, volta `replied: false`; chame de novo para continuar.
+- Se Denis responder pelo celular no meio, a espera para e devolve `youReplied`.
+- `keep_watching_minutes` (padrão 30): sem resposta até o timeout, o servidor continua de olho na conversa
+  (mesmo fora de `MONITOR_RULES`, nas instâncias monitoradas) e, quando a pessoa responder, deixa a sugestão
+  pendente depois de `quiet_seconds`, sem esperar o `DEBOUNCE_SECONDS`.
+- `monitor_status` mostra as esperas (`waitForReply`) e as conversas sob vigia (`watching`).

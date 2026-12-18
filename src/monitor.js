@@ -89,11 +89,25 @@ function msgLabel(m, { transcription, imageDescription, noisePatterns = [] } = {
   return `[${type || 'mensagem'}]`;
 }
 
-export function createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay, styles }) {
+export function createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay, styles, onMessage }) {
   const noisePatterns = config.noisePatterns || [];
   const rules = parseRules(config.monitorRules);
   const debounceMs = config.debounceSeconds * 1000;
   const timers = new Map(); // "inst|chat" -> timeout
+  // Conversas que o Claude pediu para continuar de olho (wait_for_reply sem resposta): entram no escopo por um tempo,
+  // com espera curta, para a sugestão sair logo que a pessoa responder. Chave pelo número/LID sem sufixo.
+  const watches = new Map(); // "inst|usuario" -> { until, debounceMs, chatId }
+  const userKey = (instName, id) => `${norm(instName)}|${String(id || '').split('@')[0]}`;
+  function watchFor(instName, ...ids) {
+    for (const id of ids) {
+      if (typeof id !== 'string' || !id) continue;
+      const w = watches.get(userKey(instName, id));
+      if (!w) continue;
+      if (w.until > Date.now()) return w;
+      watches.delete(userKey(instName, id));
+    }
+    return null;
+  }
   const seen = new Map(); // messageid -> ts (dedupe)
   const groupNames = new Map(); // "inst|chat" -> { name, at }
   const contactNames = new Map(); // "inst|chat" -> { names: [], at }
@@ -371,13 +385,27 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
     }
   }
 
-  function schedule(inst, chatId, isGroup, rule) {
+  function schedule(inst, chatId, isGroup, rule, waitMs = debounceMs) {
     const key = `${inst.name}|${chatId}`;
     clearTimeout(timers.get(key));
     timers.set(
       key,
-      setTimeout(() => generate(inst, chatId, isGroup, rule), debounceMs),
+      setTimeout(() => generate(inst, chatId, isGroup, rule), waitMs),
     );
+  }
+
+  // wait_for_reply sem resposta: continua de olho nesta conversa por alguns minutos.
+  function watch(instName, chatId, minutes, quietSeconds) {
+    if (!enabled) return { active: false, reason: 'monitoramento desligado neste servidor' };
+    if (!rulesFor(instName).length) return { active: false, reason: `a instância "${instName}" não recebe o webhook de mensagens (não está em MONITOR_RULES)` };
+    const until = Date.now() + minutes * 60 * 1000;
+    const w = { until, debounceMs: Math.max(3, quietSeconds) * 1000, chatId };
+    watches.set(userKey(instName, chatId), w);
+    if (watches.size > 500) watches.delete(watches.keys().next().value);
+    return { active: true, until, minutes, quietSeconds: w.debounceMs / 1000 };
+  }
+  function unwatch(instName, chatId) {
+    watches.delete(userKey(instName, chatId));
   }
 
   async function handleEvent(body) {
@@ -394,11 +422,17 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
     }
     stats.received++;
     stats.lastEventAt = new Date().toISOString();
+    try {
+      onMessage?.(inst.name, chatId, m); // acorda quem está esperando resposta nesta conversa (wait_for_reply)
+    } catch {
+      /* nunca atrapalha o webhook */
+    }
     if (m.wasSentByApi) return; // envios feitos pela API (inclusive os aprovados aqui)
     const isGroup = Boolean(m.isGroup ?? body.chat?.wa_isGroup ?? chatId.endsWith('@g.us'));
     // repasse obrigatório (independe do escopo das sugestões)
     if (relay?.enabled && isGroup && relay.isOurs(m)) relay.onMessage(inst, m, chatId).catch((err) => console.error(`[repasse] ${err.message}`));
-    const rule = await matchRule(rulesFor(inst.name), inst, chatId, isGroup, body);
+    const watch = watchFor(inst.name, chatId, m.sender_pn, m.sender);
+    const rule = (await matchRule(rulesFor(inst.name), inst, chatId, isGroup, body)) || (watch ? { kind: 'watch' } : null);
     if (!rule) return;
     stats.inScope++;
     const key = `${inst.name}|${chatId}`;
@@ -406,6 +440,7 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
       // Denis respondeu manualmente: cancela espera e descarta sugestão pendente dessa conversa
       clearTimeout(timers.get(key));
       timers.delete(key);
+      if (watch) for (const [k, w] of watches) if (w === watch) watches.delete(k);
       const n = store.supersedeChat(inst.name, chatId, 'respondido manualmente');
       if (n) console.log(`[monitor] ${inst.name} ${chatId}: você respondeu; ${n} sugestão(ões) descartada(s)`);
       return;
@@ -423,7 +458,7 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
         return; // lista automática de estoque/preço: não gera sugestão
       }
     }
-    schedule(inst, chatId, isGroup, rule);
+    schedule(inst, chatId, isGroup, rule, watch?.debounceMs);
   }
 
   // Rota do webhook: URL secreta + token da instância no corpo precisam conferir.
@@ -522,10 +557,11 @@ export function createMonitor({ config, registry, store, suggest, transcriber, v
       debounceSeconds: config.debounceSeconds,
       rules: rules.map((r) => ({ instance: r.instance, scope: describeRule(r) })),
       waiting: [...timers.keys()].length,
+      watching: [...watches.values()].filter((w) => w.until > Date.now()).map((w) => ({ chat: w.chatId, until: new Date(w.until).toISOString() })),
       stats,
       suggestions: store.counts(),
     };
   }
 
-  return { router, ensureWebhooks, status, _handleEvent: handleEvent };
+  return { router, ensureWebhooks, status, watch, unwatch, _handleEvent: handleEvent };
 }

@@ -232,6 +232,7 @@ before(async () => {
       MONITOR_RULES: 'denis paraguay=*;denis vindi=group:vindi;denis vindi=contact:bilal;denis paraguay=contact:Bilal',
       WEBHOOK_SECRET,
       DEBOUNCE_SECONDS: '1',
+      WAIT_POLL_MS: '2000',
       SEND_CHECK_TIMEOUT_MS: '600',
       RELAY_RULES: 'denis paraguay|comprovante|comprovante,pix,@imagem|pagamento|movimenta|0.02;denis paraguay|transferencia|transfer|movimenta|pagamento|0.02;denis paraguay|pedido|pedido,@documento|movimenta,pagamento||0.02',
       RELAY_SENDERS: 'crown mobile',
@@ -331,7 +332,7 @@ test('fluxo completo', async () => {
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, ['approve_reply', 'call_status', 'cancel_nudge', 'chat_details', 'check_numbers', 'connect_instance', 'create_instance', 'delete_instance', 'delete_knowledge', 'delete_message', 'discard_reply', 'disconnect_instance', 'dismiss_alert', 'edit_message',
-      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_calls', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_nudges', 'list_pending_replies', 'make_call', 'mark_as_read', 'message_status', 'monitor_status', 'nudge', 'openrouter_credits', 'pin_message', 'react_to_message', 'read_messages', 'reject_call', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'whatsapp_status']);
+      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_calls', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_nudges', 'list_pending_replies', 'make_call', 'mark_as_read', 'message_status', 'monitor_status', 'nudge', 'openrouter_credits', 'pin_message', 'react_to_message', 'read_messages', 'reject_call', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'wait_for_reply', 'whatsapp_status']);
   globalThis.__token = token;
 
   const call = async (name, args) => {
@@ -1223,4 +1224,93 @@ test('mensagem nova antes de enviar: check_new_since segura, force envia, approv
   assert.match(nr.data.freshCheck.reason, /sem referência/);
   const st = (await call('monitor_status', {})).data.sendCheck;
   assert.ok(st.checks >= 8 && st.held >= 6 && st.skipped >= 1 && st.noReference >= 1 && typeof st.avgMs === 'number', JSON.stringify(st));
+});
+
+test('esperar a resposta: acorda pelo webhook, espera a pessoa terminar, para se Denis responder e continua de olho', async () => {
+  const token = await oauthLogin();
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    return { error: r.isError ? r.content[0].text : null, data: r.isError ? null : JSON.parse(r.content[0].text) };
+  };
+  const jid = '595981444444@s.whatsapp.net';
+  const chat = (freshChats[jid] = []);
+  const t0 = Date.now() - 60_000;
+  chat.push({ messageid: 'W1', chatid: jid, fromMe: false, senderName: 'Cliente', text: 'tem o 15 pro?', messageTimestamp: t0 });
+  const read = await call('read_messages', { chat_id: jid, instance: 'denis paraguay', transcribe_audio: false, read_images: false, read_documents: false });
+  assert.equal(read.data.latestId, 'W1');
+  const sent = await call('send_message', { chat_id: jid, text: 'tenho sim, qual cor?', instance: 'denis paraguay' });
+  assert.equal(sent.data.sent, true);
+  chat.push({ messageid: 'NEW1', chatid: jid, fromMe: true, wasSentByApi: true, text: 'tenho sim, qual cor?', messageTimestamp: Date.now() });
+
+  // a pessoa manda duas mensagens seguidas: a espera só volta depois de quiet_seconds sem nada novo
+  const started = Date.now();
+  const waiting = call('wait_for_reply', { chat_id: jid, instance: 'denis paraguay', quiet_seconds: 3, timeout_seconds: 30 });
+  await sleep(600);
+  const w2 = { messageid: 'W2', chatid: jid, fromMe: false, senderName: 'Cliente', text: 'preto', messageTimestamp: Date.now() };
+  chat.push(w2);
+  await hook(WEBHOOK_SECRET, event('denis paraguay', jid, w2));
+  await sleep(1500);
+  const w3 = { messageid: 'W3', chatid: jid, fromMe: false, senderName: 'Cliente', text: 'e quanto fica?', messageTimestamp: Date.now() };
+  chat.push(w3);
+  await hook(WEBHOOK_SECRET, event('denis paraguay', jid, w3));
+  const res = await waiting;
+  const took = Date.now() - started;
+  assert.equal(res.error, null, res.error);
+  assert.equal(res.data.replied, true);
+  assert.deepEqual(res.data.newMessages.map((m) => m.text), ['preto', 'e quanto fica?']);
+  assert.equal(res.data.latestId, 'W3');
+  assert.ok(took >= 2100 + 3000 && took < 2100 + 3000 + 2000, `respondeu ~3 s depois da última (${took} ms)`);
+  // o que a espera trouxe conta como lido: o envio seguinte sai sem segurar
+  const s2 = await call('send_message', { chat_id: jid, text: 'R$ 5.000', instance: 'denis paraguay', reply_to_message_id: 'W3' });
+  assert.equal(s2.data.sent, true);
+  assert.equal(s2.data.freshCheck.since, 'W3');
+
+  // se a resposta chegou antes de chamar a espera, volta logo depois da pausa
+  const w4 = { messageid: 'W4', chatid: jid, fromMe: false, senderName: 'Cliente', text: 'fechado', messageTimestamp: Date.now() + 10 };
+  chat.push(w4);
+  const quick = await call('wait_for_reply', { chat_id: jid, instance: 'denis paraguay', quiet_seconds: 3, timeout_seconds: 20 });
+  assert.deepEqual(quick.data.newMessages.map((m) => m.text), ['fechado']);
+  assert.ok(quick.data.waitedSeconds <= 4, `waited ${quick.data.waitedSeconds}`);
+
+  // Denis responde pelo celular no meio da espera: para e avisa
+  const waiting2 = call('wait_for_reply', { chat_id: jid, instance: 'denis paraguay', quiet_seconds: 10, timeout_seconds: 30 });
+  await sleep(500);
+  const w5 = { messageid: 'W5', chatid: jid, fromMe: false, senderName: 'Cliente', text: 'manda o pix', messageTimestamp: Date.now() };
+  chat.push(w5);
+  await hook(WEBHOOK_SECRET, event('denis paraguay', jid, w5));
+  await sleep(300);
+  const w6 = { messageid: 'W6', chatid: jid, fromMe: true, text: 'te mando já', messageTimestamp: Date.now() };
+  chat.push(w6);
+  await hook(WEBHOOK_SECRET, event('denis paraguay', jid, w6));
+  const r2 = await waiting2;
+  assert.equal(r2.data.youReplied.text, 'te mando já');
+  assert.deepEqual(r2.data.newMessages.map((m) => m.text), ['manda o pix']);
+  assert.ok(r2.data.waitedSeconds < 5);
+
+  // ninguém responde: volta replied:false e o servidor continua de olho (conversa fora do escopo do monitoramento)
+  const jid2 = '5562900001111@s.whatsapp.net';
+  const chat2 = (freshChats[jid2] = []);
+  chat2.push({ messageid: 'V1', chatid: jid2, fromMe: true, text: 'te mandei o link', messageTimestamp: Date.now() - 5000 });
+  const none = await call('wait_for_reply', { chat_id: jid2, instance: 'denis vindi', quiet_seconds: 3, timeout_seconds: 5, keep_watching_minutes: 10 });
+  assert.equal(none.data.replied, false);
+  assert.equal(none.data.timedOut, true);
+  assert.equal(none.data.keepWatching.active, true);
+  assert.ok((await call('monitor_status', {})).data.watching.some((w) => w.chat === jid2));
+  const v2 = { messageid: 'V2', chatid: jid2, fromMe: false, senderName: 'Cliente', text: 'vi agora, pode ser amanhã?', messageTimestamp: Date.now() };
+  chat2.push(v2);
+  await hook(WEBHOOK_SECRET, event('denis vindi', jid2, v2));
+  let item;
+  for (let i = 0; i < 80 && !item; i++) {
+    await sleep(100);
+    item = ((await call('list_pending_replies', {})).data.replies || []).find((r) => r.chatId === jid2);
+  }
+  assert.ok(item, `sugestão criada pela vigia, logs:\n${logs.slice(-1500)}`);
+  // sem vigia, a mesma conversa fora do escopo não gera sugestão
+  const jid3 = '5562900002222@s.whatsapp.net';
+  freshChats[jid3] = [];
+  await hook(WEBHOOK_SECRET, event('denis vindi', jid3, { text: 'oi' }));
+  await sleep(1500);
+  assert.ok(!((await call('list_pending_replies', {})).data.replies || []).some((r) => r.chatId === jid3));
+  const st = (await call('monitor_status', {})).data.waitForReply;
+  assert.ok(st.waits >= 4 && st.replied >= 3 && st.timedOut >= 1 && st.wakeups >= 2 && st.active === 0, JSON.stringify(st));
 });

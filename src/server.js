@@ -3,7 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { loadConfig } from './config.js';
 import { createOAuth } from './oauth.js';
 import { createInstanceRegistry } from './uazapi.js';
-import { createMcpServer, sendMediaVia } from './tools.js';
+import { createMcpServer, sendMediaVia, notifyChatMessage } from './tools.js';
 import { createStore } from './store.js';
 import { createSuggester } from './ai.js';
 import { createMonitor } from './monitor.js';
@@ -80,7 +80,7 @@ const nudges = createNudges({
   calls,
   timing: process.env.NUDGE_TEST_FAST === 'true' ? { answerGraceMs: 1500, pollMs: 100, intervalScale: 0.01 } : {},
 });
-const monitor = createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay, styles });
+const monitor = createMonitor({ config, registry, store, suggest, transcriber, vision, knowledge, alerts, relay, styles, onMessage: notifyChatMessage });
 // Aprende o jeito de escrever de cada número 1 min depois de subir (só onde ainda não há perfil recente).
 if (process.env.STYLE_AUTO_LEARN !== 'false' && suggest) setTimeout(() => styles.autoLearn(registry).catch(() => {}), 60_000).unref();
 
