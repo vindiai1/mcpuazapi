@@ -3,6 +3,10 @@ import { z } from 'zod';
 import { isAudio } from './transcribe.js';
 import { isImage, isPdf } from './vision.js';
 import { describeCall } from './calls.js';
+import { createMediaFiles, DEFAULT_CHUNK, MAX_CHUNK } from './media-file.js';
+
+// Arquivo original das mídias (cache em memória compartilhado entre as sessões MCP).
+const mediaFiles = createMediaFiles();
 
 const TZ = process.env.TIMEZONE || 'America/Sao_Paulo';
 
@@ -1027,6 +1031,38 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       const inst = await registry.get(instance);
       const r = await inst.client.download({ id: message_id });
       return clean({ fileURL: r?.fileURL, mimetype: r?.mimetype, transcription: r?.transcription });
+    }),
+  );
+
+  server.registerTool(
+    'get_media_file',
+    {
+      title: 'Arquivo original de uma mídia',
+      description:
+        'Baixa pelo servidor e devolve o ARQUIVO ORIGINAL da mídia de uma mensagem (PDF, imagem, áudio, vídeo, documento), ' +
+        'para você ler o próprio arquivo em vez do resumo de documentContent/imageContent (que é feito por outro modelo e pode errar). ' +
+        'Resposta: file { name, mimeType, sizeBytes, sha256 (do arquivo inteiro), encoding: "base64", base64, offset, length, nextOffset, done }. ' +
+        'Arquivo grande vem em partes: chame de novo com offset = nextOffset até done: true, junte as partes em ordem e confira o sha256. ' +
+        'Só leitura: nada é enviado.',
+      inputSchema: {
+        message_id: z.string().describe('Id da mensagem (campo "id" retornado por read_messages ou fetch_history)'),
+        chat_id: z.string().optional().describe('Id do grupo ou conversa da mensagem (ajuda a achar o nome do arquivo)'),
+        instance: instanceParam,
+        offset: z.number().int().min(0).default(0).describe('Byte do arquivo onde começa esta parte (use nextOffset da parte anterior)'),
+        max_bytes: z
+          .number()
+          .int()
+          .min(1024)
+          .max(MAX_CHUNK)
+          .default(DEFAULT_CHUNK)
+          .describe(`Tamanho máximo desta parte em bytes do arquivo (padrão ${DEFAULT_CHUNK}, máx. ${MAX_CHUNK})`),
+      },
+      annotations: READ,
+    },
+    wrap(async ({ message_id, chat_id, instance, offset, max_bytes }) => {
+      const inst = await registry.get(instance);
+      const r = await mediaFiles.part(inst, { messageId: message_id, chatId: chat_id ? toChatId(chat_id) : undefined, offset, maxBytes: max_bytes });
+      return clean({ instance: inst.name, ...r, file: { ...r.file, timestamp: fmtTime(r.file.timestamp) } });
     }),
   );
 

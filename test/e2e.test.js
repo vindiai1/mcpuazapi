@@ -37,6 +37,7 @@ const freshChats = {}; // conversas do teste de mensagem nova antes de enviar
 // Estado das instâncias na uazapi simulada (gestão de instâncias e vigia de quedas)
 const instState = { 'denis vindi': 'connected', 'denis paraguay': 'connected', outra: 'connected' };
 const adminCalls = [];
+const BIG_PDF = Buffer.from(Array.from({ length: 5000 }, (_, i) => (i * 7 + 3) % 256));
 const QR = `data:image/png;base64,${Buffer.from('PNG-FALSO-'.repeat(40)).toString('base64')}`;
 let mock, child, logs = '';
 
@@ -70,6 +71,7 @@ before(async () => {
       }
       if (req.url === '/files/img1.jpg') return res.writeHead(200, { 'Content-Type': 'image/jpeg' }).end('IMAGEM-FALSA');
       if (req.url === '/files/nota1.pdf') return res.writeHead(200, { 'Content-Type': 'application/pdf' }).end('%PDF-FALSO');
+      if (req.url === '/files/big.pdf') return res.writeHead(200, { 'Content-Type': 'application/pdf' }).end(BIG_PDF);
       if (req.url === '/files/aud1.mp3') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end('AUDIO-FALSO');
       if (req.url === '/openrouter/chat/completions') {
         const parsed = JSON.parse(body);
@@ -140,6 +142,8 @@ before(async () => {
       const reqBody = body ? JSON.parse(body) : {};
       if (req.url === '/group/info' && reqBody.groupjid !== '120363000000000001@g.us') return json({ JID: reqBody.groupjid, Name: GROUP_NAMES[reqBody.groupjid] || 'Outro', Participants: [] });
       if (req.url === '/group/info') return json({ JID: '120363000000000001@g.us', Name: GROUP_NAMES['120363000000000001@g.us'], Participants: [{ JID: '1@lid', PhoneNumber: '5511999999999@s.whatsapp.net', DisplayName: 'Ana', IsAdmin: true }, { JID: '2@lid', DisplayName: 'Beto' }] });
+      if (req.url === '/message/find' && reqBody.id === 'BIGPDF') return json({ messages: [{ messageid: 'BIGPDF', chatid: 'ENT@g.us', senderName: 'MOVIMENTAÇÃO', messageType: 'DocumentMessage', content: { fileName: '../../tmp/ROMANEIO MARJOR.pdf', mimetype: 'application/pdf', caption: 'romaneio' }, messageTimestamp: 1766000000000 }] });
+      if (req.url === '/message/download' && reqBody.id === 'BIGPDF') return json({ fileURL: `http://127.0.0.1:${mock.address().port}/files/big.pdf`, mimetype: 'application/pdf' });
       if (req.url === '/message/find' && reqBody.chatid === 'STYLE@g.us') return json({ messages: [
         ...Array.from({ length: 20 }, (_, i) => ({ messageid: `S${i}`, fromMe: true, text: i === 0 ? 'me liga no +55 11 98888-7777 blz' : `show, manda ${i}`, messageTimestamp: 1765000000000 + i })),
         { messageid: 'SAPI', fromMe: true, wasSentByApi: true, text: 'Fico à disposição!', messageTimestamp: 1765000000100 },
@@ -332,7 +336,7 @@ test('fluxo completo', async () => {
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, ['approve_reply', 'call_status', 'cancel_nudge', 'chat_details', 'check_numbers', 'connect_instance', 'create_instance', 'delete_instance', 'delete_knowledge', 'delete_message', 'discard_reply', 'disconnect_instance', 'dismiss_alert', 'edit_message',
-      'fetch_history', 'get_group', 'get_knowledge', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_calls', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_nudges', 'list_pending_replies', 'make_call', 'mark_as_read', 'message_status', 'monitor_status', 'nudge', 'openrouter_credits', 'pin_message', 'react_to_message', 'read_messages', 'reject_call', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'wait_for_reply', 'whatsapp_status']);
+      'fetch_history', 'get_group', 'get_knowledge', 'get_media_file', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_calls', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_nudges', 'list_pending_replies', 'make_call', 'mark_as_read', 'message_status', 'monitor_status', 'nudge', 'openrouter_credits', 'pin_message', 'react_to_message', 'read_messages', 'reject_call', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'update_chat', 'update_group_members', 'wait_for_reply', 'whatsapp_status']);
   globalThis.__token = token;
 
   const call = async (name, args) => {
@@ -373,6 +377,33 @@ test('fluxo completo', async () => {
   assert.equal(sttCalls.length, 1);
   assert.ok(sttCalls[0].hasModel && sttCalls[0].hasAudio && sttCalls[0].auth === 'Bearer chave-falsa-de-teste' && /multipart/.test(sttCalls[0].type));
   assert.ok(calls.some((c) => c.url === '/message/download' && c.body.id === 'AUD1' && c.body.generate_mp3 === true));
+  // arquivo original em partes (get_media_file)
+  const dlBefore = calls.filter((c) => c.url === '/message/download' && c.body.id === 'BIGPDF').length;
+  const parts = [];
+  let off = 0;
+  for (let i = 0; i < 10; i++) {
+    const r = await call('get_media_file', { message_id: 'BIGPDF', chat_id: 'ENT@g.us', instance: 'paraguay', offset: off, max_bytes: 2048 });
+    assert.equal(r.file.encoding, 'base64');
+    parts.push(r.file);
+    if (r.file.done) break;
+    off = r.file.nextOffset;
+  }
+  assert.equal(parts.length, 3);
+  const joined = Buffer.concat(parts.map((f) => Buffer.from(f.base64, 'base64')));
+  assert.ok(joined.equals(BIG_PDF), 'o arquivo juntado é igual ao original');
+  assert.equal(parts[0].sha256, crypto.createHash('sha256').update(BIG_PDF).digest('hex'));
+  assert.equal(parts[0].sizeBytes, 5000);
+  assert.equal(parts[0].name, 'ROMANEIO MARJOR.pdf', 'nome sem pastas');
+  assert.equal(parts[0].mimeType, 'application/pdf');
+  assert.equal(parts[0].documentId, 'BIGPDF');
+  assert.equal(calls.filter((c) => c.url === '/message/download' && c.body.id === 'BIGPDF').length - dlBefore, 1, 'baixa uma vez só (cache entre as partes)');
+  const imgFile = await call('get_media_file', { message_id: 'IMG1', instance: 'Denis Vindi' });
+  assert.equal(Buffer.from(imgFile.file.base64, 'base64').toString(), 'IMAGEM-FALSA');
+  assert.equal(imgFile.file.done, true);
+  assert.match(imgFile.file.name, /^imagem-IMG1\.jpg$|^documento-IMG1\.jpg$/);
+  const badOff = await rpc(token, 'tools/call', { name: 'get_media_file', arguments: { message_id: 'BIGPDF', instance: 'paraguay', offset: 9999 } });
+  assert.ok(badOff.isError && /passa do fim/.test(badOff.content[0].text));
+
   // lendo de novo não transcreve outra vez (cache)
   await call('read_messages', { chat_id: '120363000000000001', instance: 'Denis Vindi', limit: 10 });
   assert.equal(sttCalls.length, 1);
