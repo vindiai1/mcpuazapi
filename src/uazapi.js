@@ -1,4 +1,5 @@
 // Cliente HTTP mínimo para a API uazapiGO (v2). Autenticação via header "token".
+import { sleep, isNetworkError, isTimeout, neverReachedServer, describeNetError, fetchRetry } from './net.js';
 
 export class UazapiError extends Error {
   constructor(message, status, body) {
@@ -14,10 +15,18 @@ const READ_PATHS = new Set([
   '/group/list', '/group/info', '/message/find', '/chat/find', '/chat/details', '/chat/check',
   '/message/status', '/message/download', '/instance/status', '/labels', '/webhook',
 ]);
+// Escritas que podem ser repetidas sem efeito duplicado (o resultado é o mesmo).
+const IDEMPOTENT_WRITES = new Set([
+  '/message/react', '/message/markread', '/message/edit', '/message/pin',
+  '/chat/read', '/chat/pin', '/chat/archive', '/chat/mute',
+]);
+// Envios de texto: numa falha de rede no meio do caminho, confere na conversa se a mensagem
+// já saiu antes de tentar de novo (nunca manda duas vezes).
+const VERIFY_SEND_PATHS = new Set(['/send/text']);
 const MIN_GAP_MS = Number(process.env.UAZAPI_MIN_GAP_MS || 150);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const NET_RETRIES = Number(process.env.UAZAPI_NET_RETRIES || 3);
 
-export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000, minGapMs = MIN_GAP_MS, retryBaseMs = 500 }) {
+export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000, minGapMs = MIN_GAP_MS, retryBaseMs = 500, verifyWaitsMs = [1500, 3000] }) {
   // Fila por token: no mínimo minGapMs entre chamadas (a uazapi aceita ~10 por segundo).
   let last = Promise.resolve();
   let lastAt = 0;
@@ -32,36 +41,111 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000, minGapM
   }
 
   async function request(method, path, opts = {}) {
-    const canRetry = method === 'GET' || READ_PATHS.has(path);
+    const isRead = method === 'GET' || (READ_PATHS.has(path) && path !== '/webhook');
+    const canRetryHttp = method === 'GET' || READ_PATHS.has(path);
+    const canRetryNet = isRead || IDEMPOTENT_WRITES.has(path);
+    // Chamada com prazo curto (ex.: conferência antes de enviar): no máximo 1 repetição e sem repetir timeout.
+    const budgeted = opts.timeoutMs && opts.timeoutMs < 10_000;
+    const maxNet = budgeted ? 1 : NET_RETRIES;
+    const startedAt = Date.now();
+    let verified = false;
     for (let attempt = 0; ; attempt++) {
       await slot();
       try {
         return await once(method, path, opts);
       } catch (err) {
-        const status = err instanceof UazapiError ? err.status : 0;
-        // 503 = número desconectado: repetir não ajuda.
-        const retryable = canRetry && attempt < 3 && (status === 429 || (status >= 500 && status !== 503));
-        if (!retryable) throw err;
-        const after = Number(err.retryAfter);
-        await sleep(after > 0 ? Math.min(after * 1000, 10_000) : retryBaseMs * 2 ** attempt);
+        if (err instanceof UazapiError && !err.network) {
+          const status = err.status;
+          // 503 = número desconectado: repetir não ajuda.
+          const retryable = canRetryHttp && attempt < 3 && (status === 429 || (status >= 500 && status !== 503));
+          if (!retryable) throw err;
+          const after = Number(err.retryAfter);
+          await sleep(after > 0 ? Math.min(after * 1000, 10_000) : retryBaseMs * 2 ** attempt);
+          continue;
+        }
+        if (!err.network) throw err;
+        const timedOut = isTimeout(err.cause);
+        let retry = false;
+        if (attempt < maxNet) {
+          if (neverReachedServer(err.cause)) retry = true; // não chegou à uazapi: seguro até para envio
+          else if (canRetryNet) retry = !(timedOut && (budgeted || attempt >= 1));
+          else if (VERIFY_SEND_PATHS.has(path) && !verified && verifySent) {
+            // Pode ter saído: confere na conversa antes de mandar de novo.
+            verified = true;
+            const found = await verifySent(opts.body, startedAt).catch(() => undefined);
+            if (found === undefined) {
+              err.message += ' Não deu para conferir se a mensagem saiu: veja a conversa (read_messages) antes de mandar de novo.';
+              throw err;
+            }
+            if (found) {
+              console.warn(`[rede] uazapi ${method} ${path}: ${describeNetError(err.cause)}; a mensagem já tinha saído (${found.messageid || found.id}), não reenviada`);
+              return { ...found, recoveredAfterNetworkError: true };
+            }
+            retry = true;
+          }
+        }
+        if (!retry) {
+          if (!canRetryNet && !neverReachedServer(err.cause) && method !== 'GET') {
+            err.message += ' A ação pode ter sido feita mesmo assim: confira antes de repetir.';
+          }
+          throw err;
+        }
+        console.warn(`[rede] uazapi ${method} ${path}: ${describeNetError(err.cause)}; tentando de novo (${attempt + 1}/${maxNet})`);
+        await sleep(retryBaseMs * 2 ** attempt);
       }
     }
   }
 
+  // Depois de uma falha de rede num envio de texto: procura nas últimas mensagens da conversa uma
+  // enviada por este número com o mesmo texto desde o início da tentativa.
+  // Devolve a mensagem (já saiu), null (não saiu) ou lança erro (não deu para conferir).
+  async function verifySentText(body, startedAt) {
+    const number = String(body?.number || '');
+    const text = String(body?.text || '').trim();
+    if (!number || !text) throw new Error('sem destino/texto');
+    const chatid = number.includes('@') ? number : `${number.replace(/\D/g, '')}@s.whatsapp.net`;
+    const since = startedAt - 5_000;
+    for (const wait of verifyWaitsMs) {
+      await sleep(wait);
+      await slot();
+      const r = await once('POST', '/message/find', { body: { chatid, limit: 20, offset: 0 }, timeoutMs: 10_000 });
+      const hit = (r?.messages || []).find((m) => {
+        if (!m?.fromMe) return false;
+        const t = Number(m.messageTimestamp) || 0;
+        const ms = t && t < 1e12 ? t * 1000 : t;
+        return (!ms || ms >= since) && String(m.text ?? m.content?.text ?? '').trim() === text;
+      });
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const verifySent = verifySentText;
+
   async function once(method, path, { body, query, timeoutMs: perCall } = {}) {
     const url = new URL(baseUrl + path);
     if (query) for (const [k, v] of Object.entries(query)) if (v !== undefined) url.searchParams.set(k, String(v));
-    const res = await fetch(url, {
-      method,
-      headers: {
-        token,
-        Accept: 'application/json',
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(perCall || timeoutMs),
-    });
-    const text = await res.text();
+    const limit = perCall || timeoutMs;
+    let res, text;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          token,
+          Accept: 'application/json',
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(limit),
+      });
+      text = await res.text();
+    } catch (err) {
+      // Falha de rede (conexão caiu, DNS, timeout): vira erro claro com o motivo real.
+      if (!isNetworkError(err)) throw err;
+      const e = new UazapiError(`uazapi ${method} ${path}: falha de rede (${describeNetError(err, limit)})`, 0, null);
+      e.network = true;
+      e.cause = err;
+      throw e;
+    }
     let data;
     try {
       data = text ? JSON.parse(text) : null;
@@ -178,10 +262,11 @@ export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, all
   async function load() {
     const list = [];
     if (adminToken) {
-      const res = await fetch(`${baseUrl}/instance/all`, {
-        headers: { admintoken: adminToken, Accept: 'application/json' },
-        signal: AbortSignal.timeout(30_000),
-      });
+      const res = await fetchRetry(
+        `${baseUrl}/instance/all`,
+        { headers: { admintoken: adminToken, Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) },
+        { label: 'uazapi GET /instance/all' },
+      );
       const text = await res.text();
       if (!res.ok) throw new UazapiError(`uazapi GET /instance/all -> HTTP ${res.status}: ${text.slice(0, 200)}`, res.status, text);
       const data = JSON.parse(text);
@@ -217,8 +302,14 @@ export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, all
 
   async function all({ refresh = false } = {}) {
     if (!cache || refresh || Date.now() - cacheAt > cacheMs) {
-      cache = await load();
-      cacheAt = Date.now();
+      try {
+        cache = await load();
+        cacheAt = Date.now();
+      } catch (err) {
+        // Rede instável: segue com a lista anterior (os tokens não mudam) em vez de falhar a ferramenta.
+        if (!cache || refresh) throw err;
+        console.warn(`[rede] não deu para atualizar a lista de instâncias (${err.message}); usando a anterior`);
+      }
     }
     return cache;
   }

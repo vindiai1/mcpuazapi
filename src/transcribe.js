@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fetchRetry } from './net.js';
 
 const MAX_CACHE = 5000;
 const FAIL_RETRY_MS = 30 * 60 * 1000;
@@ -93,7 +94,7 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
     const out = new Map();
     for (const q of ['', '?output_modalities=all']) {
       try {
-        const res = await fetch(`${base}/models${q}`, { signal: AbortSignal.timeout(20000) });
+        const res = await fetchRetry(`${base}/models${q}`, { signal: AbortSignal.timeout(20000) });
         if (!res.ok) continue;
         const body = await res.json();
         for (const m of body?.data || []) out.set(m.id, m);
@@ -168,7 +169,7 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
     const form = new FormData();
     form.append('model', modelId);
     form.append('file', new Blob([bytes], { type: fmt.mime }), fmt.name);
-    const res = await fetch(`${base}/audio/transcriptions`, {
+    const res = await fetchRetry(`${base}/audio/transcriptions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'X-Title': 'mcp-uazapi' },
       body: form,
@@ -181,7 +182,7 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
   }
 
   async function viaChat(modelId, bytes, fmt) {
-    const res = await fetch(`${base}/chat/completions`, {
+    const res = await fetchRetry(`${base}/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'X-Title': 'mcp-uazapi' },
       body: JSON.stringify({
@@ -215,7 +216,7 @@ export function createTranscriber({ apiKey, baseUrl = 'https://openrouter.ai/api
     }
     url = url || directUrl;
     if (!url) throw new Error('a uazapi não devolveu o arquivo do áudio');
-    const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+    const res = await fetchRetry(url, { signal: AbortSignal.timeout(60000) });
     if (!res.ok) throw new Error(`download do áudio falhou (HTTP ${res.status})`);
     const bytes = new Uint8Array(await res.arrayBuffer());
     return sendAudio(m, bytes, audioFormat('audio.mp3'));

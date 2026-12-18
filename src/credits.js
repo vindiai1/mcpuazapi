@@ -2,6 +2,7 @@
 // O OpenRouter só responde esse endpoint com uma "management key" (permissão Billing: Read Only).
 // Use OPENROUTER_MANAGEMENT_KEY; sem ela, tenta a OPENROUTER_API_KEY normal e explica o que falta.
 // Nunca devolve nem loga a chave.
+import { fetchRetry } from './net.js';
 
 const round = (n) => Math.round(Number(n) * 100) / 100;
 
@@ -11,7 +12,7 @@ export function createCreditsChecker({ managementKey, apiKey, baseUrl = 'https:/
 
   async function check({ alertBelow = 15 } = {}) {
     if (!key) throw new Error('Nenhuma chave do OpenRouter configurada. Defina OPENROUTER_MANAGEMENT_KEY na Railway.');
-    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/credits`, {
+    const res = await fetchRetry(`${baseUrl.replace(/\/$/, '')}/credits`, {
       headers: { Authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(15_000),
     });

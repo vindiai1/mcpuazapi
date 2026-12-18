@@ -12,6 +12,7 @@ import express from 'express';
 import net from 'node:net';
 import { createSigner } from './tokens.js';
 import { MAX_AUDIO_BYTES } from './transcribe.js';
+import { fetchRetry } from './net.js';
 
 const LINK_TTL = 30 * 60; // 30 min
 const MAX_USES = 10; // por link (em memória)
@@ -62,7 +63,7 @@ export function createAudioUpload({ config, transcriber }) {
     }
     if (u.protocol !== 'https:') throw new Error('só aceito URL https');
     if (isPrivateHost(u.hostname)) throw new Error('endereço não permitido');
-    const res = await fetch(u, { redirect: 'follow', signal: AbortSignal.timeout(60000) });
+    const res = await fetchRetry(u, { redirect: 'follow', signal: AbortSignal.timeout(60000) });
     if (!res.ok) throw new Error(`download do áudio falhou (HTTP ${res.status})`);
     if (isPrivateHost(new URL(res.url).hostname)) throw new Error('endereço não permitido');
     const bytes = await readLimited(res);

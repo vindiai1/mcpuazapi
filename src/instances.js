@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createSigner } from './tokens.js';
 import { createUazapiClient, UazapiError } from './uazapi.js';
+import { fetchRetry } from './net.js';
 
 const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -51,7 +52,7 @@ export function createInstanceAdmin({ config, registry, alerts }) {
 
   async function adminCall(method, p, body) {
     if (!adminToken) throw new Error('UAZAPI_ADMIN_TOKEN não configurado no servidor: sem ele não dá para gerenciar instâncias.');
-    const res = await fetch(`${baseUrl}${p}`, {
+    const res = await (method === 'GET' ? fetchRetry : fetch)(`${baseUrl}${p}`, {
       method,
       headers: { admintoken: adminToken, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,

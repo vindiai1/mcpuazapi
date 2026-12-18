@@ -5,6 +5,7 @@
 // OpenRouter o Gemini Flash mais novo com visão (senão um GPT mini ou um Qwen VL). O id escolhido aparece no log e em monitor_status.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fetchRetry } from './net.js';
 
 const MAX_CACHE = 5000;
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -112,7 +113,7 @@ export function createVision({ apiKey, baseUrl = 'https://openrouter.ai/api/v1',
       resolving = (async () => {
         let models = [];
         try {
-          const res = await fetch(`${base}/models`, { signal: AbortSignal.timeout(20000) });
+          const res = await fetchRetry(`${base}/models`, { signal: AbortSignal.timeout(20000) });
           if (res.ok) models = (await res.json())?.data || [];
         } catch (err) {
           if (!model) throw err;
@@ -170,7 +171,7 @@ export function createVision({ apiKey, baseUrl = 'https://openrouter.ai/api/v1',
     }
     const url = dl?.fileURL || directUrl;
     if (!url) throw new Error('a uazapi não devolveu o arquivo');
-    const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+    const res = await fetchRetry(url, { signal: AbortSignal.timeout(60000) });
     if (!res.ok) throw new Error(`download do arquivo falhou (HTTP ${res.status})`);
     const bytes = Buffer.from(await res.arrayBuffer());
     if (bytes.length > (kind === 'pdf' ? MAX_PDF_BYTES : MAX_BYTES)) throw new Error('arquivo grande demais');
@@ -180,7 +181,7 @@ export function createVision({ apiKey, baseUrl = 'https://openrouter.ai/api/v1',
       kind === 'pdf'
         ? { type: 'file', file: { filename: fileName || 'documento.pdf', file_data: `data:application/pdf;base64,${bytes.toString('base64')}` } }
         : { type: 'image_url', image_url: { url: `data:${mime};base64,${bytes.toString('base64')}` } };
-    const r = await fetch(`${base}/chat/completions`, {
+    const r = await fetchRetry(`${base}/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'X-Title': 'mcp-uazapi' },
       body: JSON.stringify({

@@ -4,6 +4,7 @@
 // clientes ou conteúdo privado. O perfil entra no prompt das respostas sugeridas.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fetchRetry } from './net.js';
 
 const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
 
@@ -97,7 +98,7 @@ export function createStyles({ dataDir, apiKey, baseUrl = 'https://openrouter.ai
     if (!apiKey) throw new Error('OPENROUTER_API_KEY não configurada.');
     const m = resolveModel ? await resolveModel() : null;
     if (!m?.id) throw new Error('Modelo de IA não configurado.');
-    const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+    const res = await fetchRetry(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'X-Title': 'mcp-uazapi' },
       body: JSON.stringify({

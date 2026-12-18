@@ -4,6 +4,7 @@
 // Modelo: AI_MODEL (id exato do OpenRouter). Sem AI_MODEL, o servidor consulta a lista pública
 // de modelos do OpenRouter e escolhe o DeepSeek 4.1 (ou, se não existir, o DeepSeek mais recente),
 // registrando no log o id escolhido.
+import { fetchRetry } from './net.js';
 
 const SCHEMA = {
   type: 'object',
@@ -81,7 +82,7 @@ export function createSuggester({ apiKey, model, extraInstructions, baseUrl = 'h
   let lastError = null;
 
   async function fetchModels() {
-    const res = await fetch(`${base}/models`, { signal: AbortSignal.timeout(20000) });
+    const res = await fetchRetry(`${base}/models`, { signal: AbortSignal.timeout(20000) });
     if (!res.ok) throw new Error(`OpenRouter /models respondeu HTTP ${res.status}`);
     const body = await res.json();
     return Array.isArray(body?.data) ? body.data : [];
@@ -149,7 +150,7 @@ export function createSuggester({ apiKey, model, extraInstructions, baseUrl = 'h
 
     let res;
     try {
-      res = await fetch(`${base}/chat/completions`, {
+      res = await fetchRetry(`${base}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'X-Title': 'mcp-uazapi' },
         body: JSON.stringify(payload),
