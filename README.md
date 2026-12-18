@@ -25,6 +25,7 @@ O admin token é usado apenas para `GET /instance/all` e nunca sai do servidor.
 | `read_messages` | Lê mensagens de um grupo ou conversa (paginado), com áudios transcritos, imagens e PDFs lidos |
 | `fetch_history` | Pede ao celular mensagens mais antigas que as guardadas (`/message/history-sync`), opcionalmente lendo os PDFs |
 | `get_media_link` | Link para baixar a mídia de uma mensagem |
+| `get_media_file` | Arquivo original da mídia (PDF, imagem, áudio, documento) em base64, baixado pelo servidor, com nome, tipo, tamanho e SHA-256; arquivo grande vem em partes (`offset` / `nextOffset` até `done`) |
 | `send_message` | Envia texto para grupo/contato, podendo citar uma mensagem e mencionar pessoas |
 | `react_to_message` | Reage com emoji |
 | `mark_as_read` | Marca mensagens como lidas |
