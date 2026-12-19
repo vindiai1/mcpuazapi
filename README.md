@@ -10,6 +10,8 @@ Com `UAZAPI_ADMIN_TOKEN`, o servidor atende várias instâncias da uazapi. Toda 
 aceita o parâmetro `instance` (nome completo ou parcial, ex.: `vindi`). `list_groups` e
 `list_chats` sem `instance` buscam em todas e indicam em qual instância está cada resultado.
 O admin token é usado apenas para `GET /instance/all` e nunca sai do servidor.
+O dono (master) vê **todas** as instâncias do servidor nas ferramentas de mensagem; uma instância nova aparece sozinha
+assim que existe na uazapi, sem mexer em variável. Convidados veem só as deles. O vigia de quedas cobre todas.
 
 \* Defina `UAZAPI_ADMIN_TOKEN` ou `UAZAPI_TOKEN`.
 
@@ -159,7 +161,7 @@ Trocar `AUTH_SECRET` ou `LOGIN_PASSWORD` derruba as sessões de todos, convidado
 |---|---|---|
 | `UAZAPI_URL` | sim | URL da sua instância, ex.: `https://SEU-SUBDOMINIO.uazapi.com` |
 | `UAZAPI_ADMIN_TOKEN` | sim* | Admin token do servidor: o MCP lista as instâncias e usa o token de cada uma |
-| `UAZAPI_INSTANCES` | não | Nomes das instâncias liberadas, separados por vírgula (vazio = todas) |
+| `UAZAPI_INSTANCES` | não | Números principais, separados por vírgula (vazio = todos): onde o webhook de ligações é cadastrado ao subir e o estilo é aprendido sozinho. O master vê todas as instâncias de qualquer jeito |
 | `UAZAPI_TOKEN` | sim* | Alternativa: token de uma única instância |
 | `LOGIN_PASSWORD` | sim | Senha da tela de login (mín. 8 caracteres) |
 | `AUTH_SECRET` | sim | Segredo aleatório, mín. 32 caracteres |

@@ -271,7 +271,10 @@ export function pickInstance(list, name, emptyMessage = 'Nenhuma instância da u
 // Registro de instâncias. Com admin token, lista as instâncias do servidor
 // (GET /instance/all) e cria um cliente para cada uma usando o token dela.
 // O admin token só é usado para essa listagem e nunca sai do servidor.
-// extraAllowed(name): libera também instâncias fora de UAZAPI_INSTANCES (as atribuídas a convidados).
+// Com admin token, TODAS as instâncias do servidor entram no registro (o dono/master vê todas; convidados são
+// filtrados em scope.js). UAZAPI_INSTANCES passa a dizer só quais são os números principais ("core"), onde rodam as
+// rotinas de fundo (webhook de ligações, aprender estilo). extraAllowed(name) também marca como principal
+// (ex.: números de convidados).
 export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, allowedNames = [], extraAllowed = null, cacheMs = 60_000 }) {
   const allowed = allowedNames.map((n) => n.toLowerCase());
   let cache = null;
@@ -291,8 +294,9 @@ export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, all
       const items = Array.isArray(data) ? data : data?.instances || [];
       for (const inst of items) {
         if (!inst?.token) continue;
-        if (allowed.length && !allowed.includes(String(inst.name || '').toLowerCase()) && !(extraAllowed && extraAllowed(inst.name))) continue;
+        const core = !allowed.length || allowed.includes(String(inst.name || '').toLowerCase()) || Boolean(extraAllowed && extraAllowed(inst.name));
         list.push({
+          core,
           name: inst.name || inst.id,
           profileName: inst.profileName,
           status: inst.status,
@@ -346,5 +350,10 @@ export function createInstanceRegistry({ baseUrl, adminToken, instanceToken, all
     return (await all()).find((i) => i.token === token) || null;
   }
 
-  return { all, get, select, byToken };
+  // Só os números principais (UAZAPI_INSTANCES + convidados), para rotinas de fundo.
+  async function core(opts) {
+    return (await all(opts)).filter((i) => i.core !== false);
+  }
+
+  return { all, core, get, select, byToken };
 }

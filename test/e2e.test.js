@@ -351,11 +351,11 @@ test('fluxo completo', async () => {
   assert.ok(!JSON.stringify(saldo).includes('mgmt-falsa'), 'a chave não pode vazar');
 
   const status = await call('whatsapp_status', {});
-  assert.deepEqual(status.instances.map((i) => i.instance).sort(), ['denis paraguay', 'denis vindi'], 'só as instâncias liberadas');
+  assert.deepEqual(status.instances.map((i) => i.instance).sort(), ['denis paraguay', 'denis vindi', 'outra'], 'master vê todas as instâncias do servidor');
   assert.ok(!JSON.stringify(status).includes('NAO-VAZAR'), 'token da instância não pode vazar');
 
   const groups = await call('list_groups', { search: 'Equ' });
-  assert.equal(groups.groups.length, 2, 'busca em todas as instâncias');
+  assert.equal(groups.groups.length, 3, 'busca em todas as instâncias');
   const vindiGroup = groups.groups.find((g) => g.instance === 'denis vindi');
   assert.equal(vindiGroup.name, 'Equipe denis vindi');
 
@@ -413,7 +413,8 @@ test('fluxo completo', async () => {
   assert.equal(sent.id, 'NEW1');
   const sendCall = calls.find((c) => c.url === '/send/text');
   assert.deepEqual({ i: sendCall.inst, n: sendCall.body.number, t: sendCall.body.text, r: sendCall.body.replyid }, { i: 'denis vindi', n: '120363000000000001@g.us', t: 'oi', r: 'B' });
-  assert.ok(calls.every((c) => c.inst !== 'outra'), 'instância não liberada nunca é usada');
+  // master vê todas as instâncias do servidor, mas só manda por onde foi pedido e não mexe nos webhooks das que não são principais
+  assert.ok(calls.filter((c) => c.inst === 'outra').every((c) => c.url !== '/send/text' && !(c.url === '/webhook' && c.method === 'POST')), 'outra: nada enviado nem webhook cadastrado');
   assert.ok(calls.every((c) => !c.admintoken), 'admin token só é usado em /instance/all');
 });
 
@@ -908,7 +909,9 @@ test('gestão de instâncias: listar, QR Code, código, alerta de queda, criar, 
   const all = await call('list_instances', {});
   assert.equal(all.count, 3);
   const outra = all.instances.find((i) => i.name === 'outra');
-  assert.equal(outra.usedByMessagingTools, false, 'outra não é usada nas ferramentas de mensagem');
+  assert.equal(outra.usedByMessagingTools, true, 'master usa todas nas ferramentas de mensagem');
+  assert.equal(outra.main, undefined, 'outra não é número principal');
+  assert.equal(all.instances.find((i) => i.name === 'denis vindi').main, true);
   assert.equal(all.watch.enabled, true);
   assert.ok(!JSON.stringify(all).includes(TOKENS.outra) && !JSON.stringify(all).includes(ADMIN_TOKEN), 'tokens nunca vazam');
 

@@ -167,7 +167,7 @@ export function createStyles({ dataDir, apiKey, baseUrl = 'https://openrouter.ai
       if (!apiKey) return;
       let list = [];
       try {
-        list = await registry.all();
+        list = await (registry.core ? registry.core() : registry.all());
       } catch (err) {
         console.warn(`[estilo] não consegui listar instâncias: ${err.message}`);
         return;

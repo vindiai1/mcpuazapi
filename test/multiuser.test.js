@@ -177,7 +177,7 @@ test('convite, login do convidado, isolamento e revogação', async () => {
   const gGroups = await guest.call('list_groups', {});
   assert.deepEqual([...new Set(gGroups.groups.map((g) => g.instance))], ['convidado-amigo']);
   const oGroups = await owner.call('list_groups', {});
-  assert.deepEqual([...new Set(oGroups.groups.map((g) => g.instance))].sort(), ['convidado-amigo', 'denis paraguay', 'denis vindi'], 'master vê tudo');
+  assert.deepEqual([...new Set(oGroups.groups.map((g) => g.instance))].sort(), ['convidado-amigo', 'denis paraguay', 'denis vindi', 'outra'], 'master vê todas as instâncias do servidor');
   const denied = await guest.raw('send_message', { instance: 'denis vindi', chat_id: '5511999999999', text: 'oi', force: true });
   assert.ok(denied.isError && /não encontrada/.test(denied.content[0].text), 'convidado não usa número do dono');
   assert.equal(sent.length, 0);
