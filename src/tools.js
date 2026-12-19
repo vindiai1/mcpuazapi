@@ -1,4 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { mcpSkill, skillAnswer } from './skill.js';
 import { z } from 'zod';
 import { isAudio } from './transcribe.js';
 import { isImage, isPdf } from './vision.js';
@@ -261,7 +262,9 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         'Mensagem nova antes de enviar: todo envio numa conversa confere antes, sozinho e rápido, se a outra pessoa mandou algo depois da última ' +
         'mensagem que você leu (read_messages) ou da que gerou a sugestão (approve_reply). Se mandou, nada é enviado e volta held: true com as ' +
         'mensagens novas (áudio transcrito, imagem descrita). Decida: se muda a resposta, refaça e mostre de novo; se não muda, envie com force: true. ' +
-        'Se a conferência falhar ou demorar, o envio sai assim mesmo e o resultado avisa em freshCheck.',
+        'Se a conferência falhar ou demorar, o envio sai assim mesmo e o resultado avisa em freshCheck. ' +
+        `Skill deste MCP: ${mcpSkill().name} ${mcpSkill().version} (${mcpSkill().updatedAt}); vindi__skill entrega o SKILL.md com o changelog: ` +
+        'se a skill salva no Claude da pessoa tiver outra versão, proponha a atualização.',
     },
   );
 
@@ -2285,6 +2288,23 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       }),
     );
   }
+
+  server.registerTool(
+    'vindi__skill',
+    {
+      title: 'Skill deste MCP',
+      description:
+        'A skill do Claude recomendada para este MCP (o SKILL.md), com versão e changelog (mais nova primeiro). ' +
+        'Compare a versão com o metadata.version da skill salva no Claude da pessoa; se for diferente, proponha a atualização com as mudanças no meio. ' +
+        'sinceVersion = a versão salva (só as entradas mais novas e upToDate); includeSkill false deixa o texto do SKILL.md de fora.',
+      inputSchema: {
+        sinceVersion: z.string().optional().describe('Versão da skill salva no Claude (x.y.z)'),
+        includeSkill: z.boolean().optional().describe('false = só versão e changelog (padrão true)'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    wrap(async (args) => skillAnswer(mcpSkill(), args)),
+  );
 
   return server;
 

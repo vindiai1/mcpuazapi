@@ -316,3 +316,13 @@ checagem antes de enviar. Nada é enviado.
   (mesmo fora de `MONITOR_RULES`, nas instâncias monitoradas) e, quando a pessoa responder, deixa a sugestão
   pendente depois de `quiet_seconds`, sem esperar o `DEBOUNCE_SECONDS`.
 - `monitor_status` mostra as esperas (`waitForReply`) e as conversas sob vigia (`watching`).
+
+## A skill deste MCP (`vindi__skill`)
+
+`skill/SKILL.md` é a skill do Claude para usar este MCP (`assistente-whatsapp`), entregue por `vindi__skill` com a versão
+(`metadata.version`), a data e o changelog (`skill/CHANGELOG.md`, mais nova primeiro). As instruções do servidor também
+dizem a versão. O Claude compara com a skill salva na conta e propõe a atualização.
+
+A skill anda junto com as ferramentas: `test/skill.test.js` falha quando uma ferramenta ou os argumentos dela mudam, ou o
+SKILL.md muda, sem atualizar `skill/skill.lock.json`. Para corrigir, no mesmo PR: atualize o SKILL.md, ponha uma versão
+nova no CHANGELOG.md e no `metadata.version` e rode `npm run skill:lock` (ele não atualiza o lock sem versão nova).
