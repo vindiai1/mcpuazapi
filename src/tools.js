@@ -1881,7 +1881,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
       {
         title: 'Todas as instâncias do servidor uazapi',
         description:
-          'Lista TODAS as instâncias (números) do servidor uazapi, inclusive as que não são usadas nas ferramentas de mensagem, com status ' +
+          'Lista TODAS as instâncias (números) do servidor uazapi, com status ' +
           '(connected, connecting, disconnected), número, nome do perfil e última desconexão. Com "instance", mostra só ela (status ao vivo). ' +
           'Também mostra o vigia de quedas (watch).',
         inputSchema: { instance: z.string().optional().describe('Nome (ou parte do nome) de uma instância para ver só ela') },
@@ -1950,7 +1950,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         title: 'Criar instância',
         description:
           'Cria uma instância nova no servidor uazapi (um número novo a conectar) e devolve o link do QR Code para conectar. ' +
-          'Para ela aparecer nas ferramentas de mensagem, o nome precisa estar em UAZAPI_INSTANCES (ou essa variável vazia).',
+          'Assim que conectar, ela já aparece nas ferramentas de mensagem (todas as instâncias do servidor aparecem para o dono).',
         inputSchema: {
           name: z.string().min(2).max(60).describe('Nome da instância (ex.: "hellen vindi")'),
           link_minutes: z.number().int().min(5).max(1440).default(60),

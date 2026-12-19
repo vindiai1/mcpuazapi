@@ -247,7 +247,8 @@ export function createCalls({ config, registry, dataDir }) {
       return [];
     }
     const out = [];
-    for (const inst of await registry.all()) {
+    // Ao subir, só nos números principais; nos outros o webhook é cadastrado antes da primeira ligação.
+    for (const inst of await (registry.core ? registry.core() : registry.all())) {
       try {
         out.push(await ensureWebhookOnce(inst));
       } catch (err) {

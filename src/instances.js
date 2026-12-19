@@ -88,7 +88,8 @@ export function createInstanceAdmin({ config, registry, alerts, users = null }) 
     isBusiness: i.isBusiness || undefined,
     lastDisconnect: i.lastDisconnect || undefined,
     lastDisconnectReason: i.lastDisconnectReason || undefined,
-    usedByMessagingTools: !allowed.length || allowed.includes(String(i.name || '').toLowerCase()) || Boolean(users?.isMemberInstance(i.name)),
+    usedByMessagingTools: true, // o master usa todas nas ferramentas de mensagem
+    main: !allowed.length || allowed.includes(String(i.name || '').toLowerCase()) || undefined, // número principal (UAZAPI_INSTANCES)
     guest: users?.ownerOf(i.name)?.username, // convidado dono deste número (só ele o vê nas ferramentas de mensagem)
   });
 
