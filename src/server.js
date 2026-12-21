@@ -3,7 +3,8 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { loadConfig } from './config.js';
 import { createOAuth } from './oauth.js';
 import { createInstanceRegistry } from './uazapi.js';
-import { createMcpServer, sendMediaVia, notifyChatMessage } from './tools.js';
+import { createMcpServer, sendMediaVia, notifyChatMessage, markSent } from './tools.js';
+import { createOutbox } from './outbox.js';
 import { createStore } from './store.js';
 import { createSuggester } from './ai.js';
 import { createMonitor } from './monitor.js';
@@ -20,7 +21,7 @@ import { createCalls } from './calls.js';
 import { createNudges } from './nudge.js';
 import { toChatId } from './tools.js';
 import { createUsers, createInviteRouter } from './users.js';
-import { scopedRegistry, scopedStore, scopedAlerts, scopedKnowledge, scopedStyles, scopedCalls, scopedNudges, scopedMonitor } from './scope.js';
+import { scopedRegistry, scopedStore, scopedAlerts, scopedKnowledge, scopedStyles, scopedCalls, scopedNudges, scopedMonitor, scopedOutbox } from './scope.js';
 import { registerAccountTools, connectMemberWhatsApp } from './account-tools.js';
 
 const config = loadConfig();
@@ -74,6 +75,16 @@ const credits = createCreditsChecker({
   managementKey: config.openrouterManagementKey,
   apiKey: config.openrouterApiKey,
   baseUrl: config.openrouterBaseUrl,
+});
+// Textos aprovados: o servidor garante a entrega (repete sem duplicar, retoma após reinício, alerta se desistir).
+const testSteps = process.env.OUTBOX_TEST_STEPS_MS; // só para os testes
+const outbox = createOutbox({
+  dataDir: config.dataDir,
+  registry,
+  store,
+  alerts,
+  onSent: markSent,
+  ...(testSteps ? { retryStepsMs: testSteps.split(',').map(Number), confirmMs: 300 } : {}),
 });
 const instanceAdmin = createInstanceAdmin({ config, registry, alerts, users });
 // Aviso opcional por WhatsApp quando uma instância cai (INSTANCE_ALERT_NOTIFY="instância|número").
@@ -150,10 +161,12 @@ app.post('/mcp', requireBearer, express.json({ limit: '30mb' }), async (req, res
     instanceAdmin: scope.isOwner ? instanceAdmin : null,
     calls: scopedCalls(calls, scope),
     nudges: scopedNudges(nudges, scope),
+    outbox: scopedOutbox(outbox, scope),
   });
   registerAccountTools(server, { scope, users, instanceAdmin, registry: reg });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
+    if (!res.writableFinished) console.warn(`[mcp] o cliente desconectou antes da resposta (${req.body?.params?.name || req.body?.method || '?'}); o que já começou continua`);
     transport.close();
     server.close();
   });
@@ -188,6 +201,7 @@ app.listen(config.port, () => {
     .then(() => monitor.ensureWebhooks())
     .then(() => calls.ensureWebhooks())
     .then(() => nudges.resume());
+  outbox.resume();
   instanceAdmin.startWatch();
   // Saldo do OpenRouter no log da inicialização (só números, nunca a chave).
   credits()

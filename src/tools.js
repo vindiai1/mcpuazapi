@@ -4,6 +4,7 @@ import { isAudio } from './transcribe.js';
 import { isImage, isPdf } from './vision.js';
 import { describeCall } from './calls.js';
 import { createMediaFiles, DEFAULT_CHUNK, MAX_CHUNK } from './media-file.js';
+import { errorText } from './outbox.js';
 
 // Arquivo original das mídias (cache em memória compartilhado entre as sessões MCP).
 const mediaFiles = createMediaFiles();
@@ -126,7 +127,7 @@ function formatChat(c) {
 }
 
 const ok = (data) => ({ content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] });
-const fail = (err) => ({ isError: true, content: [{ type: 'text', text: `Erro: ${err?.message || err}` }] });
+const fail = (err) => ({ isError: true, content: [{ type: 'text', text: `Erro: ${errorText(err)}` }] });
 
 function wrap(fn) {
   return async (args) => {
@@ -200,7 +201,7 @@ function addWaiter(keys, wake) {
   };
 }
 const sentIds = new Set(); // ids das mensagens enviadas pelo MCP (para distinguir de respostas de Denis pelo celular)
-function markSent(instName, chatid, id) {
+export function markSent(instName, chatid, id) {
   if (id) {
     sentIds.add(String(id));
     if (sentIds.size > 5000) sentIds.delete(sentIds.values().next().value);
@@ -235,7 +236,7 @@ export function sendMediaVia(inst, { chat_id, type, file, mimetype, caption, fil
   );
 }
 
-export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits, instanceAdmin, calls, nudges }) {
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits, instanceAdmin, calls, nudges, outbox }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.3.0' },
     {
@@ -261,9 +262,25 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         'Mensagem nova antes de enviar: todo envio numa conversa confere antes, sozinho e rápido, se a outra pessoa mandou algo depois da última ' +
         'mensagem que você leu (read_messages) ou da que gerou a sugestão (approve_reply). Se mandou, nada é enviado e volta held: true com as ' +
         'mensagens novas (áudio transcrito, imagem descrita). Decida: se muda a resposta, refaça e mostre de novo; se não muda, envie com force: true. ' +
-        'Se a conferência falhar ou demorar, o envio sai assim mesmo e o resultado avisa em freshCheck.',
+        'Se a conferência falhar ou demorar, o envio sai assim mesmo e o resultado avisa em freshCheck. ' +
+        'Envio garantido (send_message e approve_reply): se a chamada voltar com erro vazio, interrompida ou cancelada, ela quase sempre nem chegou aqui ' +
+        '(acontece quando o usuário manda outra mensagem no chat no meio). O ok do usuário continua valendo: chame de novo na hora, com os mesmos ' +
+        'argumentos, sem perguntar outra vez, a não ser que a mensagem nova dele mude o texto ou mande parar. Repetir é seguro: a mesma mensagem não sai ' +
+        'duas vezes (volta alreadySent: true). Com retrying: true o servidor segue tentando sozinho por cerca de 15 minutos: não mande de novo por outro ' +
+        'caminho. O que não saiu aparece em notSent (list_pending_replies) e em list_alerts, com o motivo: conte ao usuário.',
     },
   );
+
+  // Registro de cada chamada (nome, desfecho e tempo; nunca o conteúdo) e garantia de que nenhum erro volta sem texto.
+  const register = server.registerTool.bind(server);
+  server.registerTool = (name, cfg, handler) =>
+    register(name, cfg, async (...a) => {
+      const started = Date.now();
+      const r = await handler(...a);
+      if (r?.isError && !String(r.content?.[0]?.text || '').trim()) r.content = [{ type: 'text', text: `Erro em ${name} (sem descrição).` }];
+      console.log(`[tool] ${name}: ${r?.isError ? 'ERRO' : 'ok'} em ${Date.now() - started} ms`);
+      return r;
+    });
 
   // ---- Checagem de "mensagem nova antes de enviar" ----
   // check_new_since = id da última mensagem que o Claude leu (ou data/hora). Antes de enviar, olha se a outra pessoa
@@ -1066,6 +1083,41 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
     }),
   );
 
+  // Resultado de um envio de texto. Falha definitiva vira erro com o motivo; "ainda tentando" volta com retrying: true.
+  function delivery(o, extra = {}) {
+    if (o.status === 'failed') throw new Error(`A mensagem NÃO saiu para ${o.chatName || o.payload.number} (${o.instance}): ${o.error}`);
+    if (o.status !== 'sent') {
+      return clean({
+        sent: false,
+        retrying: true,
+        instance: o.instance,
+        chat: o.chatName || o.payload.number,
+        text: o.payload.text,
+        lastError: o.error,
+        nextTryAt: fmtTime(o.nextTryAt),
+        note: 'AINDA NÃO SAIU. O servidor continua tentando sozinho e confere a conversa antes de cada tentativa, para não duplicar. Se desistir, abre um alerta em list_alerts. Para ver o estado, chame de novo com os mesmos argumentos.',
+        ...extra,
+      });
+    }
+    return clean({
+      sent: true,
+      alreadySent: o.duplicate || undefined,
+      instance: o.instance,
+      messageId: o.messageId,
+      chat: o.chatName || o.payload.number,
+      time: fmtTime(o.sentAt),
+      status: o.waStatus,
+      text: o.payload.text,
+      note: o.duplicate ? 'Esta mesma mensagem já tinha saído nesta conversa; não mandei de novo. Se o usuário quer mesmo repetir, use send_message com repeat: true.' : undefined,
+      ...extra,
+    });
+  }
+  // Depois de um held, o mesmo texto vira um envio novo; avisa se ele já tinha saído há pouco.
+  function sameTextNote(instName, payload) {
+    const prev = outbox?.moved(instName, payload);
+    return prev ? { sameTextAlreadySentAt: fmtTime(prev.sentAt), sameTextNote: 'Este mesmo texto já saiu nesta conversa há pouco. Só mande de novo se a ideia for repetir.' } : {};
+  }
+
   const fmtPending = (i, withContext) =>
     clean({
       id: i.id,
@@ -1098,7 +1150,7 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         inputSchema: {},
         annotations: READ,
       },
-      wrap(async () => ({ ...monitor.status(), sendCheck: clean(sendCheckStats()), waitForReply: clean(waitReplyStats()) })),
+      wrap(async () => ({ ...monitor.status(), sendCheck: clean(sendCheckStats()), waitForReply: clean(waitReplyStats()), outbox: outbox ? clean(outbox.status()) : undefined })),
     );
 
     server.registerTool(
@@ -1107,9 +1159,9 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         title: 'Respostas sugeridas pendentes',
         description:
           'Lista as respostas que a IA sugeriu para conversas monitoradas e que aguardam aprovação. Mostre ao usuário a conversa, as últimas mensagens e a sugestão; destaque primeiro as marcadas como IMPORTANTE. ' +
-          'Use status="all" para ver também as já enviadas/descartadas.',
+          'Use status="all" para ver também as já enviadas/descartadas. "notSent" traz mensagens aprovadas nas últimas 24 h que não saíram ou ainda estão sendo tentadas: mostre primeiro.',
         inputSchema: {
-          status: z.enum(['pending', 'sent', 'discarded', 'superseded', 'expired', 'failed', 'all']).default('pending'),
+          status: z.enum(['pending', 'sent', 'retrying', 'discarded', 'superseded', 'expired', 'failed', 'all']).default('pending'),
           include_messages: z.boolean().default(true).describe('Incluir as últimas mensagens da conversa'),
           limit: z.number().int().min(1).max(100).default(20),
         },
@@ -1119,7 +1171,13 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         // importantes primeiro (ex.: contatos com "Bilal" no nome), depois as mais recentes
         const rank = (i) => (i.alert?.length ? 2 : 0) + (i.important ? 1 : 0);
         const items = store.list({ status, limit }).sort((a, b) => rank(b) - rank(a));
-        return { count: items.length, replies: items.map((i) => fmtPending(i, include_messages)) };
+        // Mensagens aprovadas que ainda não saíram: aparecem sempre, para nenhuma falha passar calada.
+        const waiting = outbox
+          ? outbox.notSent().map((i) =>
+              clean({ instance: i.instance, chat: i.chatName, chatId: i.payload.number, text: i.payload.text, state: i.status, error: i.error, suggestionId: i.suggestionId, nextTryAt: fmtTime(i.nextTryAt) }),
+            )
+          : [];
+        return { count: items.length, replies: items.map((i) => fmtPending(i, include_messages)), ...(waiting.length ? { notSent: waiting } : {}) };
       }),
     );
 
@@ -1274,7 +1332,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
             'ENVIA no WhatsApp uma resposta sugerida, pela instância e conversa dela. Só chame depois que o usuário aprovar explicitamente. ' +
             'Sem "text", envia a sugestão como está ("ok"); com "text", envia o texto editado pelo usuário no lugar. ' +
             'Antes de enviar, confere sozinho se a pessoa mandou algo depois da mensagem que gerou a sugestão; se mandou, NÃO envia e devolve held: true ' +
-            'com as mensagens novas (a sugestão continua pendente). Se a resposta ainda vale, chame de novo com force: true; se não, refaça o texto e mostre ao usuário.',
+            'com as mensagens novas (a sugestão continua pendente). Se a resposta ainda vale, chame de novo com force: true; se não, refaça o texto e mostre ao usuário. ' +
+            'Se a chamada for interrompida ou voltar com erro vazio, chame de novo com o mesmo id e o mesmo texto: a mesma mensagem não sai duas vezes.',
           inputSchema: {
             id: z.string().describe('Id da sugestão (de list_pending_replies)'),
             text: z.string().min(1).max(4096).optional().describe('Texto editado pelo usuário (opcional)'),
@@ -1290,7 +1349,21 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         wrap(async ({ id, text, quote_last_message, check_new_since, force }) => {
           const item = store.get(id);
           if (!item) throw new Error(`Sugestão ${id} não encontrada.`);
-          if (item.status !== 'pending') throw new Error(`Sugestão ${id} não está pendente (status: ${item.status}). Nada foi enviado.`);
+          const finalText = (text || (item.status === 'pending' ? item.suggestion : item.sentText || item.suggestion)).trim();
+          // Chamada repetida (a resposta anterior se perdeu): devolve o que aconteceu, sem mandar de novo.
+          if (['sent', 'sending', 'retrying'].includes(item.status)) {
+            const o = await outbox.forSuggestion(id);
+            const wentText = o?.payload.text ?? item.sentText;
+            const other = wentText !== finalText;
+            if (o && o.status !== 'sent') return delivery(o, { id, ...(other ? { otherText: 'O servidor está tentando mandar o texto de "text", não o que você passou agora.' } : {}) });
+            const note = other ? 'O texto que saiu é o de "text", diferente do que você passou agora. O texto novo NÃO foi enviado: use edit_message ou send_message.' : undefined;
+            return clean({ sent: true, alreadySent: true, id, instance: item.instance, chat: item.chatName || item.chatId, text: wentText, messageId: o?.messageId || item.sentMessageId, time: fmtTime(o?.sentAt || Date.parse(item.decidedAt || '')), note });
+          }
+          if (item.status === 'discarded') throw new Error(`Sugestão ${id} foi descartada (status: discarded), não está pendente. Nada foi enviado.`);
+          if (item.status === 'superseded' && item.note && !force) {
+            throw new Error(`Sugestão ${id} não está pendente (você já tinha respondido nesta conversa pelo celular). Nada foi enviado. Se o usuário quer mandar mesmo assim, chame de novo com force: true.`);
+          }
+          // pending, failed (nova tentativa) e superseded/expired (chegou mensagem depois ou passou de 24 h): a conferência abaixo mostra o que mudou.
           const created = item.createdAt ? Date.parse(item.createdAt) : undefined;
           const seen = seenByChat.get(`${item.instance}|${item.chatId}`);
           const ref =
@@ -1298,26 +1371,15 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
             (seen?.id && seen.time > (created || 0) ? seen.id : undefined) ||
             item.lastMessageId ||
             (created ? new Date(created).toISOString() : undefined);
+          const inst = await registry.get(item.instance);
+          const payload = clean({ number: item.chatId, text: finalText, replyid: quote_last_message ? item.lastMessageId : undefined, linkPreview: true });
           // se a mensagem de referência não for achada, usa a hora em que a sugestão foi criada
-          const { held, check } = await freshCheck(await registry.get(item.instance), item.chatId, ref, force, check_new_since ? undefined : created);
-          if (held) return { ...held, id, suggestion: item.suggestion, pendingStill: true };
-          const now = store.get(id);
-          if (now?.status !== 'pending') throw new Error(`Sugestão ${id} não está mais pendente (status: ${now?.status}). Nada foi enviado.`);
-          const finalText = (text || item.suggestion).trim();
-          // marca antes de enviar para evitar envio duplo em chamadas simultâneas
-          store.update(id, { status: 'sending' });
-          try {
-            const inst = await registry.get(item.instance);
-            const r = await inst.client.sendText(
-              clean({ number: item.chatId, text: finalText, replyid: quote_last_message ? item.lastMessageId : undefined, linkPreview: true }),
-            );
-            markSent(item.instance, item.chatId, r?.messageid || r?.id);
-            store.update(id, { status: 'sent', sentText: finalText, edited: Boolean(text), sentMessageId: r?.messageid || r?.id, decidedAt: new Date().toISOString() });
-            return clean({ sent: true, id, instance: item.instance, chat: item.chatName || item.chatId, text: finalText, edited: Boolean(text) || undefined, freshCheck: check });
-          } catch (err) {
-            store.update(id, { status: 'failed', error: err.message, decidedAt: new Date().toISOString() });
-            throw err;
-          }
+          const { held, check } = await freshCheck(inst, item.chatId, ref, force, check_new_since ? undefined : created);
+          if (held) return { ...held, ...sameTextNote(inst.name, payload), id, suggestion: item.suggestion, pendingStill: true };
+          if (store.get(id)?.status === 'discarded') throw new Error(`Sugestão ${id} foi descartada agora há pouco. Nada foi enviado.`);
+          store.update(id, { edited: Boolean(text) });
+          const o = await outbox.send({ inst, payload, chatName: item.chatName, suggestionId: id, force });
+          return delivery(o, { id, chat: item.chatName || item.chatId, edited: Boolean(text) || undefined, freshCheck: check });
         }),
       );
     }
@@ -1804,7 +1866,8 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         description:
           'Envia uma mensagem de texto para um grupo ou contato do WhatsApp, pela instância indicada. Pode responder (citar) uma mensagem específica. ' +
           'Mostre o texto ao usuário e confirme antes de enviar. Em grupos, "@5511999999999" no texto vira menção. ' +
-          'Antes de enviar confere sozinho se a pessoa mandou algo depois da última mensagem que você leu; se mandou, nada é enviado e volta held: true com as mensagens novas.',
+          'Antes de enviar confere sozinho se a pessoa mandou algo depois da última mensagem que você leu; se mandou, nada é enviado e volta held: true com as mensagens novas. ' +
+          'Se a chamada for interrompida ou voltar com erro vazio, chame de novo com os mesmos argumentos: a mesma mensagem não sai duas vezes.',
         inputSchema: {
           chat_id: z.string().describe('Id do grupo (…@g.us) ou número do contato com DDI'),
           text: z.string().min(1).max(4096).describe('Texto da mensagem (aceita *negrito*, _itálico_, ~riscado~)'),
@@ -1814,25 +1877,28 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
           typing_seconds: z.number().int().min(0).max(20).optional().describe('Mostra "digitando..." por alguns segundos antes de enviar'),
           check_new_since: checkParam,
           force: forceParam,
+          repeat: z
+            .boolean()
+            .default(false)
+            .describe('Mandar de novo um texto idêntico ao que acabou de sair nesta conversa. Sem isso, o mesmo texto pedido outra vez em até 10 min é tratado como repetição da chamada e não sai em dobro.'),
         },
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       },
-      wrap(async ({ chat_id, text, instance, reply_to_message_id, mentions, typing_seconds, check_new_since, force }) => {
+      wrap(async ({ chat_id, text, instance, reply_to_message_id, mentions, typing_seconds, check_new_since, force, repeat }) => {
         const inst = await registry.get(instance);
+        const payload = clean({
+          number: toChatId(chat_id),
+          text,
+          replyid: reply_to_message_id,
+          mentions,
+          linkPreview: true,
+          delay: typing_seconds ? typing_seconds * 1000 : undefined,
+        });
         const { held, check } = await freshCheck(inst, chat_id, check_new_since, force);
-        if (held) return held;
-        const r = await inst.client.sendText(
-          clean({
-            number: toChatId(chat_id),
-            text,
-            replyid: reply_to_message_id,
-            mentions,
-            linkPreview: true,
-            delay: typing_seconds ? typing_seconds * 1000 : undefined,
-          }),
-        );
-        markSent(inst.name, toChatId(chat_id), r?.messageid || r?.id);
-        return clean({ sent: true, instance: inst.name, id: r?.messageid || r?.id, chat: r?.chatid, time: fmtTime(r?.messageTimestamp), status: r?.status, freshCheck: check });
+        if (held) return { ...held, ...sameTextNote(inst.name, payload) };
+        const o = await outbox.send({ inst, payload, force, repeat });
+        const r = delivery(o, { freshCheck: check });
+        return r.sent ? { ...r, id: o.messageId } : r;
       }),
     );
 

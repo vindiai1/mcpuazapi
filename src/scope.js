@@ -142,3 +142,14 @@ export function scopedMonitor(monitor, scope) {
     },
   };
 }
+
+// Caixa de saída: cada pessoa só vê os envios dos números dela (as sugestões já chegam filtradas pelo scopedStore).
+export function scopedOutbox(outbox, scope) {
+  if (!outbox || scope.isOwner) return outbox;
+  const canSee = (name) => scope.canSee(name);
+  return {
+    ...outbox,
+    notSent: (opts = {}) => outbox.notSent({ ...opts, canSee }),
+    status: () => ({ now: outbox.status(canSee).now }),
+  };
+}

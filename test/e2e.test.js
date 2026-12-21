@@ -34,6 +34,7 @@ const outboxDownloads = [];
 const flaky = {};
 const nudgeChat = []; // mensagens da conversa usada no teste do toque
 const freshChats = {}; // conversas do teste de mensagem nova antes de enviar
+const sendPlan = {}; // número -> o que a uazapi simulada faz em cada /send/text
 // Estado das instâncias na uazapi simulada (gestão de instâncias e vigia de quedas)
 const instState = { 'denis vindi': 'connected', 'denis paraguay': 'connected', outra: 'connected' };
 const adminCalls = [];
@@ -218,6 +219,13 @@ before(async () => {
       if (req.url === '/group/updateParticipants') return json({ participants: reqBody.participants.map((p) => ({ jid: p, status: 200 })) });
       if (req.url === '/call/make') return json({ response: 'Call request accepted locally, awaiting WhatsApp confirmation', confirmed: false, ...(reqBody.fileUrl ? { audio: { requested: true, playback: 'starts_when_call_is_ready' } } : {}) });
       if (req.url === '/call/reject') return json({ response: 'Call rejected' });
+      if (req.url === '/send/text' && sendPlan[reqBody.number]?.length) {
+        const step = sendPlan[reqBody.number].shift();
+        if (step.send) (freshChats[reqBody.number] ||= []).push({ messageid: step.send, chatid: reqBody.number, fromMe: true, wasSentByApi: true, text: reqBody.text, status: step.waStatus || 'Sent', messageTimestamp: Date.now() });
+        if (step.drop) return req.socket.destroy();
+        if (step.status) return res.writeHead(step.status, { 'Content-Type': 'application/json' }).end(step.empty ? '' : '{"error":"falha simulada"}');
+        return json({ messageid: step.send, chatid: reqBody.number, status: 'Pending' });
+      }
       if (req.url === '/send/text') return json({ messageid: 'NEW1', chatid: body && JSON.parse(body).number, status: 'Pending' });
       res.writeHead(404).end('{"error":"not found"}');
     });
@@ -251,6 +259,7 @@ before(async () => {
       INSTANCE_WATCH_GRACE_SECONDS: '1',
       INSTANCE_ALERT_NOTIFY: 'denis vindi|5511988887777',
       NUDGE_TEST_FAST: 'true',
+      OUTBOX_TEST_STEPS_MS: '100,200,300',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -487,10 +496,18 @@ test('monitoramento: webhook, escopo, espera e aprovação', async () => {
   assert.equal(ok.data.sent, true);
   const send = calls.filter((c) => c.url === '/send/text').at(-1);
   assert.deepEqual({ i: send.inst, n: send.body.number, t: send.body.text }, { i: 'denis vindi', n: '120363000000000001@g.us', t: 'Oi! Vou conferir e te retorno.' });
-  assert.match((await call('approve_reply', { id: vindi.id })).error, /não está pendente/);
+  // repetir a chamada (a resposta se perdeu): devolve o envio anterior e não manda de novo
+  const again = await call('approve_reply', { id: vindi.id, text: 'Oi! Vou conferir e te retorno.' });
+  assert.equal(again.data.alreadySent, true);
+  assert.equal(again.data.messageId, 'NEW1');
+  const other = await call('approve_reply', { id: vindi.id, text: 'outro texto' });
+  assert.equal(other.data.text, 'Oi! Vou conferir e te retorno.');
+  assert.match(other.data.note, /NÃO foi enviado/);
+  assert.equal(calls.filter((c) => c.url === '/send/text' && c.body.number === '120363000000000001@g.us' && /retorno/.test(c.body.text)).length, 1);
 
   // descarta a do paraguay
   assert.equal((await call('discard_reply', { id: py.id })).data.discarded, true);
+  assert.match((await call('approve_reply', { id: py.id })).error, /descartada.*Nada foi enviado/);
   assert.equal((await call('list_pending_replies', {})).data.count, 0);
 
   // você responde manualmente: nova sugestão pendente é descartada
@@ -1346,4 +1363,118 @@ test('esperar a resposta: acorda pelo webhook, espera a pessoa terminar, para se
   assert.ok(!((await call('list_pending_replies', {})).data.replies || []).some((r) => r.chatId === jid3));
   const st = (await call('monitor_status', {})).data.waitForReply;
   assert.ok(st.waits >= 4 && st.replied >= 3 && st.timedOut >= 1 && st.wakeups >= 2 && st.active === 0, JSON.stringify(st));
+});
+
+test('envio garantido: repete falha passageira, não duplica, avisa quando não sai e nunca volta erro vazio', async () => {
+  const token = await oauthLogin();
+  const call = async (name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    return { error: r.isError ? r.content[0].text : null, data: r.isError ? null : JSON.parse(r.content[0].text) };
+  };
+  const sends = (n) => calls.filter((c) => c.url === '/send/text' && c.body.number === n).length;
+  const send = (n, text, extra = {}) => call('send_message', { chat_id: n, text, instance: 'denis paraguay', ...extra });
+  const j = (n) => `5959820000${n}@s.whatsapp.net`;
+
+  // erro 500 e número desconectado passam; a mensagem sai na mesma chamada
+  sendPlan[j(1)] = [{ status: 500, empty: true }, { status: 503 }, { send: 'G1' }];
+  freshChats[j(1)] = [];
+  const a = await send(j(1), 'fechado, 21:30');
+  assert.equal(a.data.sent, true, JSON.stringify(a));
+  assert.equal(a.data.id, 'G1');
+  assert.equal(sends(j(1)), 3);
+
+  // saiu, mas a resposta se perdeu com erro 500: acha na conversa e não manda de novo
+  sendPlan[j(2)] = [{ status: 500, send: 'G2' }];
+  const b = await send(j(2), 'já mandei a nota');
+  assert.equal(b.data.sent, true);
+  assert.equal(b.data.id, 'G2');
+  assert.equal(sends(j(2)), 1);
+
+  // a mesma chamada de novo (interrompida no cliente): não duplica; com repeat: true manda
+  const b2 = await send(j(2), 'já mandei a nota');
+  assert.equal(b2.data.alreadySent, true);
+  assert.equal(b2.data.id, 'G2');
+  assert.equal(sends(j(2)), 1);
+  assert.equal((await send(j(2), 'já mandei a nota', { repeat: true })).data.alreadySent, undefined);
+  assert.equal(sends(j(2)), 2);
+
+  // duas chamadas iguais ao mesmo tempo: uma mensagem só
+  freshChats[j(3)] = [];
+  const both = await Promise.all([send(j(3), 'oi, tudo certo?'), send(j(3), 'oi, tudo certo?')]);
+  assert.ok(both.every((r) => r.data.sent));
+  assert.equal(sends(j(3)), 1);
+
+  // cliente desiste no meio: o servidor termina, e repetir devolve o que saiu
+  freshChats[j(4)] = [];
+  sendPlan[j(4)] = [{ status: 500 }, { send: 'G4' }];
+  const ctl = new AbortController();
+  const cut = fetch(`${BASE}/mcp`, {
+    method: 'POST',
+    signal: ctl.signal,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 999, method: 'tools/call', params: { name: 'send_message', arguments: { chat_id: j(4), text: 'chego às 10', instance: 'denis paraguay' } } }),
+  }).catch((e) => e);
+  for (let i = 0; i < 50 && !sends(j(4)); i++) await sleep(20);
+  ctl.abort();
+  assert.equal((await cut).name, 'AbortError');
+  await sleep(600);
+  assert.equal(sends(j(4)), 2);
+  assert.match(logs, /desconectou antes da resposta \(send_message\)/);
+  assert.equal((await send(j(4), 'chego às 10')).data.alreadySent, true);
+  assert.equal(sends(j(4)), 2);
+
+  // não sai de jeito nenhum: erro com motivo, notSent e alerta; aprovar de novo depois funciona e encerra o alerta
+  freshChats[j(5)] = [];
+  sendPlan[j(5)] = Array.from({ length: 4 }, () => ({ status: 500 }));
+  const f = await send(j(5), 'segue o valor');
+  assert.match(f.error, /NÃO saiu.*HTTP 500: falha simulada.*Tentei 4 vez/);
+  assert.equal(sends(j(5)), 4);
+  assert.ok((await call('list_pending_replies', {})).data.notSent.some((x) => x.chatId === j(5) && x.state === 'failed' && /HTTP 500/.test(x.error)));
+  const alertOf = async () => (await call('list_alerts', {})).data.alerts.find((x) => x.kinds?.includes('envio_falhou') && x.chat === j(5));
+  assert.match((await alertOf()).message, /segue o valor/);
+  assert.equal((await send(j(5), 'segue o valor')).data.sent, true);
+  assert.equal(await alertOf(), undefined);
+
+  // erro definitivo (número inválido): não insiste
+  sendPlan[j(6)] = [{ status: 400 }];
+  assert.match((await send(j(6), 'x')).error, /HTTP 400: falha simulada/);
+  assert.equal(sends(j(6)), 1);
+
+  // a pessoa escreveu entre as tentativas: não manda por cima
+  freshChats[j(7)] = [{ messageid: 'P7', chatid: j(7), fromMe: false, text: 'já resolvi', messageTimestamp: Date.now() + 60_000 }];
+  sendPlan[j(7)] = [{ status: 500 }];
+  assert.match((await send(j(7), 'vou ver')).error, /Chegou mensagem nova/);
+  assert.equal(sends(j(7)), 1);
+
+  // o WhatsApp recusou depois de aceito: vira alerta
+  freshChats[j(8)] = [];
+  sendPlan[j(8)] = [{ send: 'G8', waStatus: 'Failed' }];
+  assert.equal((await send(j(8), 'bom dia')).data.sent, true);
+  await sleep(700);
+  assert.ok((await call('list_alerts', {})).data.alerts.some((x) => x.chat === j(8) && /recusou/.test(x.reason)));
+
+  // approve_reply: falhou, continua podendo ser aprovada
+  const jid = j(9);
+  const q = { messageid: 'QG', chatid: jid, fromMe: false, senderName: 'Cliente', text: 'fecha às 21:30?', messageTimestamp: Date.now() };
+  freshChats[jid] = [q];
+  await hook(WEBHOOK_SECRET, event('denis paraguay', jid, q));
+  let item;
+  for (let i = 0; i < 50 && !item; i++) {
+    await sleep(100);
+    item = ((await call('list_pending_replies', {})).data.replies || []).find((r) => r.chatId === jid);
+  }
+  sendPlan[jid] = Array.from({ length: 4 }, () => ({ status: 502 }));
+  const text = 'Pode ser 21:30 então, fechado 👍\nFazemos por WhatsApp msm';
+  assert.match((await call('approve_reply', { id: item.id, text })).error, /NÃO saiu.*HTTP 502/);
+  assert.ok((await call('list_pending_replies', { status: 'failed' })).data.replies.some((r) => r.id === item.id));
+  const okNow = await call('approve_reply', { id: item.id, text });
+  assert.equal(okNow.data.sent, true, JSON.stringify(okNow));
+  assert.equal((await call('approve_reply', { id: item.id, text })).data.alreadySent, true);
+  assert.equal(sends(jid), 5);
+  assert.equal(calls.filter((c) => c.url === '/send/text' && c.body.number === jid).at(-1).body.text, text);
+
+  const st = (await call('monitor_status', {})).data.outbox;
+  assert.ok(st.sinceStart.duplicatesAvoided >= 3 && st.sinceStart.recovered >= 1, JSON.stringify(st));
+  assert.match(logs, /\[tool\] send_message: ok em \d+ ms/);
+  assert.ok(!/\[tool\][^\n]*segue o valor/.test(logs), 'o log das chamadas não leva o texto');
 });

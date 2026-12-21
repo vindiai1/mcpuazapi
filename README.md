@@ -76,7 +76,7 @@ os existentes) nas instâncias monitoradas e acompanha as mensagens novas:
 |---|---|
 | `monitor_status` | Escopo monitorado, contadores e erros |
 | `list_pending_replies` | Sugestões aguardando aprovação (com as últimas mensagens) |
-| `approve_reply` | Envia a sugestão (ou o texto editado) |
+| `approve_reply` | Envia a sugestão (ou o texto editado). Repetir a chamada é seguro: não manda duas vezes |
 | `discard_reply` | Descarta sem enviar |
 
 Escopo (`MONITOR_RULES`): `nome=*` todas as conversas; `nome=groups` todos os grupos;
@@ -316,3 +316,15 @@ checagem antes de enviar. Nada é enviado.
   (mesmo fora de `MONITOR_RULES`, nas instâncias monitoradas) e, quando a pessoa responder, deixa a sugestão
   pendente depois de `quiet_seconds`, sem esperar o `DEBOUNCE_SECONDS`.
 - `monitor_status` mostra as esperas (`waitForReply`) e as conversas sob vigia (`watching`).
+
+## Envio garantido (send_message e approve_reply)
+
+Depois que um texto aprovado chega ao servidor, a entrega é responsabilidade dele (`src/outbox.js`, gravado em `DATA_DIR/outbox.json`):
+
+- **Falha passageira** (rede, 429, 5xx, número desconectado): tenta de novo sozinho por cerca de 15 minutos. A chamada espera até 25 s e, se ainda não saiu, volta com `retrying: true`.
+- **Sem duplicar:** se uma tentativa pode ter saído, confere a conversa antes de repetir. O mesmo texto pedido de novo para a mesma conversa em até 10 min devolve `alreadySent: true` (para repetir de propósito: `repeat: true`).
+- **Sem falha calada:** o que não saiu fica em `notSent` (`list_pending_replies`), em `monitor_status.outbox` e vira alerta (`envio_falhou`) em `list_alerts`, com o motivo. Também avisa quando a uazapi aceita e o WhatsApp recusa depois.
+- **Conversa mudou:** se a pessoa escreveu ou o dono respondeu pelo celular entre as tentativas, a mensagem não sai e o alerta explica (em grupo, só a resposta do dono conta).
+- **Reinício:** envios abertos são retomados ao subir.
+
+Uma chamada interrompida no aplicativo (outra mensagem do usuário no meio) pode nem chegar aqui. Nesse caso basta chamar de novo com os mesmos argumentos. O log tem uma linha por chamada (`[tool] nome: ok|ERRO em N ms`), sem conteúdo.
