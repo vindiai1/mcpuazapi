@@ -328,3 +328,14 @@ Depois que um texto aprovado chega ao servidor, a entrega é responsabilidade de
 - **Reinício:** envios abertos são retomados ao subir.
 
 Uma chamada interrompida no aplicativo (outra mensagem do usuário no meio) pode nem chegar aqui. Nesse caso basta chamar de novo com os mesmos argumentos. O log tem uma linha por chamada (`[tool] nome: ok|ERRO em N ms`), sem conteúdo.
+
+## A skill deste MCP (`vindi__skill`)
+
+`vindi__skill` entrega a skill do Claude para usar este MCP, com versão, data e changelog. O Claude compara com a skill salva
+na conta e propõe a atualização. O texto tem preferências pessoais, então **não fica neste repositório**: vem das variáveis
+`SKILL_MD` (o SKILL.md inteiro) e `SKILL_CHANGELOG` no Railway. Sem elas, a ferramenta não aparece.
+
+Aqui fica só `skill.lock.json` (versão e hashes). `test/skill.test.js` falha quando uma ferramenta ou os argumentos dela mudam
+sem versão nova da skill. Para atualizar: mude o SKILL.md, ponha a versão nova no CHANGELOG.md e no `metadata.version`, rode
+`npm run skill:lock -- PASTA`, troque as duas variáveis e faça o deploy. No log de subida, `[skill]` mostra a versão carregada
+e avisa se ela não for a do lock.

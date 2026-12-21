@@ -5,6 +5,7 @@ import { createOAuth } from './oauth.js';
 import { createInstanceRegistry } from './uazapi.js';
 import { createMcpServer, sendMediaVia, notifyChatMessage, markSent } from './tools.js';
 import { createOutbox } from './outbox.js';
+import { skillFromEnv } from './skill.js';
 import { createStore } from './store.js';
 import { createSuggester } from './ai.js';
 import { createMonitor } from './monitor.js';
@@ -86,6 +87,7 @@ const outbox = createOutbox({
   onSent: markSent,
   ...(testSteps ? { retryStepsMs: testSteps.split(',').map(Number), confirmMs: 300 } : {}),
 });
+const skill = skillFromEnv();
 const instanceAdmin = createInstanceAdmin({ config, registry, alerts, users });
 // Aviso opcional por WhatsApp quando uma instância cai (INSTANCE_ALERT_NOTIFY="instância|número").
 instanceAdmin.setNotifier(async ({ instance, number }, text) => {
@@ -162,6 +164,7 @@ app.post('/mcp', requireBearer, express.json({ limit: '30mb' }), async (req, res
     calls: scopedCalls(calls, scope),
     nudges: scopedNudges(nudges, scope),
     outbox: scopedOutbox(outbox, scope),
+    skill,
   });
   registerAccountTools(server, { scope, users, instanceAdmin, registry: reg });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

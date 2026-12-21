@@ -5,6 +5,7 @@ import { isImage, isPdf } from './vision.js';
 import { describeCall } from './calls.js';
 import { createMediaFiles, DEFAULT_CHUNK, MAX_CHUNK } from './media-file.js';
 import { errorText } from './outbox.js';
+import { skillAnswer } from './skill.js';
 
 // Arquivo original das mídias (cache em memória compartilhado entre as sessões MCP).
 const mediaFiles = createMediaFiles();
@@ -236,7 +237,7 @@ export function sendMediaVia(inst, { chat_id, type, file, mimetype, caption, fil
   );
 }
 
-export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits, instanceAdmin, calls, nudges, outbox }) {
+export function createMcpServer({ registry, allowSend, store, monitor, transcriber, vision, knowledge, alerts, styles, audioUpload, fileUpload, credits, instanceAdmin, calls, nudges, outbox, skill }) {
   const server = new McpServer(
     { name: 'whatsapp-uazapi', version: '1.3.0' },
     {
@@ -267,7 +268,10 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         '(acontece quando o usuário manda outra mensagem no chat no meio). O ok do usuário continua valendo: chame de novo na hora, com os mesmos ' +
         'argumentos, sem perguntar outra vez, a não ser que a mensagem nova dele mude o texto ou mande parar. Repetir é seguro: a mesma mensagem não sai ' +
         'duas vezes (volta alreadySent: true). Com retrying: true o servidor segue tentando sozinho por cerca de 15 minutos: não mande de novo por outro ' +
-        'caminho. O que não saiu aparece em notSent (list_pending_replies) e em list_alerts, com o motivo: conte ao usuário.',
+        'caminho. O que não saiu aparece em notSent (list_pending_replies) e em list_alerts, com o motivo: conte ao usuário.' +
+        (skill
+          ? ` Skill deste MCP: ${skill.name} ${skill.version} (${skill.updatedAt}); vindi__skill entrega o SKILL.md com o changelog: se a skill salva no Claude da pessoa tiver outra versão, proponha a atualização.`
+          : ''),
     },
   );
 
@@ -2349,6 +2353,25 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         if (!n) throw new Error(`Toque ${id} não encontrado.`);
         return { id, status: n.status };
       }),
+    );
+  }
+
+  if (skill) {
+    server.registerTool(
+      'vindi__skill',
+      {
+        title: 'Skill deste MCP',
+        description:
+          'A skill do Claude recomendada para este MCP (o SKILL.md), com versão e changelog (mais nova primeiro). ' +
+          'Compare a versão com o metadata.version da skill salva no Claude da pessoa; se for diferente, proponha a atualização com as mudanças no meio. ' +
+          'sinceVersion = a versão salva (só as entradas mais novas e upToDate); includeSkill false deixa o texto do SKILL.md de fora.',
+        inputSchema: {
+          sinceVersion: z.string().optional().describe('Versão da skill salva no Claude (x.y.z)'),
+          includeSkill: z.boolean().optional().describe('false = só versão e changelog (padrão true)'),
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      wrap(async (args) => skillAnswer(skill, args)),
     );
   }
 

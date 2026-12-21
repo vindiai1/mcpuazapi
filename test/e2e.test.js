@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { skill } from './skill-tools.js';
 
 const PASSWORD = crypto.randomBytes(12).toString('hex');
 const ADMIN_TOKEN = crypto.randomUUID();
@@ -260,6 +261,8 @@ before(async () => {
       INSTANCE_ALERT_NOTIFY: 'denis vindi|5511988887777',
       NUDGE_TEST_FAST: 'true',
       OUTBOX_TEST_STEPS_MS: '100,200,300',
+      SKILL_MD: skill.skillMd,
+      SKILL_CHANGELOG: '## 1.2.0 (2026-12-20)\n- segunda\n\n## 1.0.0 (2026-12-19)\n- primeira',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -344,7 +347,10 @@ test('fluxo completo', async () => {
 
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['approve_reply', 'assign_instance', 'call_status', 'cancel_invite', 'cancel_nudge', 'chat_details', 'check_numbers', 'connect_instance', 'create_instance', 'create_invite', 'delete_instance', 'delete_knowledge', 'delete_message', 'discard_reply', 'disconnect_instance', 'dismiss_alert', 'edit_message', 'fetch_history', 'get_group', 'get_knowledge', 'get_media_file', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_calls', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_nudges', 'list_pending_replies', 'list_users', 'make_call', 'mark_as_read', 'message_status', 'monitor_status', 'nudge', 'openrouter_credits', 'pin_message', 'react_to_message', 'reactivate_user', 'read_messages', 'reject_call', 'reset_user_password', 'revoke_user', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'unassign_instance', 'update_chat', 'update_group_members', 'wait_for_reply', 'whatsapp_status']);
+  assert.deepEqual(names, ['approve_reply', 'assign_instance', 'call_status', 'cancel_invite', 'cancel_nudge', 'chat_details', 'check_numbers', 'connect_instance', 'create_instance', 'create_invite', 'delete_instance', 'delete_knowledge', 'delete_message', 'discard_reply', 'disconnect_instance', 'dismiss_alert', 'edit_message', 'fetch_history', 'get_group', 'get_knowledge', 'get_media_file', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_calls', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_nudges', 'list_pending_replies', 'list_users', 'make_call', 'mark_as_read', 'message_status', 'monitor_status', 'nudge', 'openrouter_credits', 'pin_message', 'react_to_message', 'reactivate_user', 'read_messages', 'reject_call', 'reset_user_password', 'revoke_user', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'unassign_instance', 'update_chat', 'update_group_members', 'vindi__skill', 'wait_for_reply', 'whatsapp_status']);
+  const sk = JSON.parse((await rpc(token, 'tools/call', { name: 'vindi__skill', arguments: { sinceVersion: '1.0.0' } })).content[0].text);
+  assert.equal(sk.version, '1.2.0');
+  assert.equal(sk.skillMd, skill.skillMd);
   globalThis.__token = token;
 
   const call = async (name, args) => {
