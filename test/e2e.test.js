@@ -217,6 +217,14 @@ before(async () => {
         return json({ messageid: 'NEW3', chatid: reqBody.number, status: 'Pending' });
       }
       if (['/message/pin', '/contact/add'].includes(req.url)) return json({ status: 'ok' });
+      if (req.url === '/group/create') {
+        if (reqBody.name === 'FALHA') return res.writeHead(500).end('{"error":"Failed to create group"}');
+        const jid = (n) => `${n}@s.whatsapp.net`;
+        return setTimeout(() => json({
+          group: { JID: '120363000000000099@g.us', Name: reqBody.name, Participants: [{ JID: 'dono@lid', PhoneNumber: jid('595900000000'), IsAdmin: true, IsSuperAdmin: true }, { JID: 'a@lid', PhoneNumber: jid(reqBody.participants[0]) }, ...reqBody.participants.slice(1).map((n) => ({ JID: jid(n), PhoneNumber: jid(n), Error: 403 }))] },
+          failed: reqBody.participants.slice(1).map(jid),
+        }), 150);
+      }
       if (req.url === '/group/updateParticipants') return json({ participants: reqBody.participants.map((p) => ({ jid: p, status: 200 })) });
       if (req.url === '/call/make') return json({ response: 'Call request accepted locally, awaiting WhatsApp confirmation', confirmed: false, ...(reqBody.fileUrl ? { audio: { requested: true, playback: 'starts_when_call_is_ready' } } : {}) });
       if (req.url === '/call/reject') return json({ response: 'Call rejected' });
@@ -347,7 +355,7 @@ test('fluxo completo', async () => {
 
   const { tools } = await rpc(token, 'tools/list', {});
   const names = tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['approve_reply', 'assign_instance', 'call_status', 'cancel_invite', 'cancel_nudge', 'chat_details', 'check_numbers', 'connect_instance', 'create_instance', 'create_invite', 'delete_instance', 'delete_knowledge', 'delete_message', 'discard_reply', 'disconnect_instance', 'dismiss_alert', 'edit_message', 'fetch_history', 'get_group', 'get_knowledge', 'get_media_file', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_calls', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_nudges', 'list_pending_replies', 'list_users', 'make_call', 'mark_as_read', 'message_status', 'monitor_status', 'nudge', 'openrouter_credits', 'pin_message', 'react_to_message', 'reactivate_user', 'read_messages', 'reject_call', 'reset_user_password', 'revoke_user', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'unassign_instance', 'update_chat', 'update_group_members', 'vindi__skill', 'wait_for_reply', 'whatsapp_status']);
+  assert.deepEqual(names, ['approve_reply', 'assign_instance', 'call_status', 'cancel_invite', 'cancel_nudge', 'chat_details', 'check_numbers', 'connect_instance', 'create_group', 'create_instance', 'create_invite', 'delete_instance', 'delete_knowledge', 'delete_message', 'discard_reply', 'disconnect_instance', 'dismiss_alert', 'edit_message', 'fetch_history', 'get_group', 'get_knowledge', 'get_media_file', 'get_media_link', 'get_style', 'learn_style', 'list_alerts', 'list_calls', 'list_chats', 'list_group_members', 'list_groups', 'list_instances', 'list_knowledge', 'list_labels', 'list_nudges', 'list_pending_replies', 'list_users', 'make_call', 'mark_as_read', 'message_status', 'monitor_status', 'nudge', 'openrouter_credits', 'pin_message', 'react_to_message', 'reactivate_user', 'read_messages', 'reject_call', 'reset_user_password', 'revoke_user', 'save_contact', 'save_knowledge', 'save_style', 'send_contact', 'send_location', 'send_media', 'send_menu', 'send_message', 'transcribe_audio', 'unassign_instance', 'update_chat', 'update_group_members', 'vindi__skill', 'wait_for_reply', 'whatsapp_status']);
   const sk = JSON.parse((await rpc(token, 'tools/call', { name: 'vindi__skill', arguments: { sinceVersion: '1.0.0' } })).content[0].text);
   assert.equal(sk.version, '1.2.0');
   assert.equal(sk.skillMd, skill.skillMd);
@@ -822,6 +830,40 @@ test('funções do atendimento: menu, fixar, leitura, participantes, contato, ba
   assert.deepEqual({ f: last('/send/media').body.file, m: last('/send/media').body.mimetype }, { f: 'data:application/pdf;base64,JVBERi0xLjQK', m: 'application/pdf' });
   const both = await raw('send_media', { chat_id: '5511999999999', type: 'image', file_url: 'https://example.com/a.jpg', file_base64: 'AAAA', instance: 'vindi' });
   assert.ok(both.isError && /file_url ou file_base64/.test(both.content[0].text));
+});
+
+test('create_group: cria uma vez, diz quem não entrou e não duplica', async () => {
+  const token = globalThis.__token;
+  const raw = (args) => rpc(token, 'tools/call', { name: 'create_group', arguments: args });
+  const parse = (r) => JSON.parse(r.content[0].text);
+  const created = () => calls.filter((c) => c.url === '/group/create');
+  const people = ['+55 11 98888-7777', '5511988887777', '+595 975 000000'];
+
+  // duas chamadas iguais ao mesmo tempo: só uma cria
+  const both = await Promise.all([raw({ name: ' PROJETO ', participants: people, instance: 'paraguay' }), raw({ name: 'projeto', participants: people, instance: 'paraguay' })]);
+  assert.equal(created().length, 1);
+  assert.equal(both.filter((r) => r.isError && /já está sendo criado/.test(r.content[0].text)).length, 1);
+  const g = parse(both.find((r) => !r.isError));
+  assert.deepEqual(created()[0].body.participants, ['5511988887777', '595975000000'], 'só dígitos, sem repetir');
+  assert.equal(created()[0].body.name.toLowerCase(), 'projeto');
+  assert.deepEqual([g.created, g.instance, g.group_id], [true, 'denis paraguay', '120363000000000099@g.us']);
+  assert.deepEqual(g.members.map((m) => [m.phone, m.role]), [['595900000000', 'superadmin'], ['5511988887777', 'member']]);
+  assert.deepEqual(g.notAdded, ['595975000000@s.whatsapp.net']);
+  const everyone = parse(await raw({ name: 'Todos', participants: ['5511988887777'], instance: 'vindi' }));
+  assert.deepEqual(everyone.notAdded, []);
+
+  // já existe um com o mesmo nome: não cria, a não ser que peçam
+  const n = created().length;
+  const dup = parse(await raw({ name: 'equipe denis vindi', participants: people, instance: 'vindi' }));
+  assert.deepEqual([dup.created, dup.existing[0].id, created().length], [false, '120363000000000001@g.us', n]);
+  assert.equal(parse(await raw({ name: 'Equipe denis vindi', participants: people, instance: 'vindi', allow_same_name: true })).created, true);
+
+  // número inválido não cria; erro da uazapi não é repetido
+  const n2 = created().length;
+  assert.ok((await raw({ name: 'X', participants: ['123'], instance: 'vindi' })).isError);
+  assert.equal(created().length, n2);
+  assert.ok((await raw({ name: 'FALHA', participants: ['5511988887777'], instance: 'vindi' })).isError);
+  assert.equal(created().length, n2 + 1);
 });
 
 test('transcribe_audio: link de upload, base64 e URL', async () => {

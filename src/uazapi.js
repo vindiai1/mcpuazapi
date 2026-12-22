@@ -225,6 +225,8 @@ export function createUazapiClient({ baseUrl, token, timeoutMs = 30_000, minGapM
     pinMessage: ({ id, pin, duration }) => request('POST', '/message/pin', { body: { id, pin, ...(pin ? { duration } : {}) } }),
     // Confirmações de entrega e leitura de uma mensagem enviada.
     messageStatus: ({ id, limit = 50 }) => request('POST', '/message/status', { body: { id, limit } }),
+    // Cria um grupo (o próprio número entra como dono). Nunca se repete: um timeout pode já ter criado.
+    createGroup: ({ name, participants }) => request('POST', '/group/create', { body: { name, participants }, timeoutMs: 60_000 }),
     // Participantes de grupo: add | remove | promote | demote | approve | reject.
     updateParticipants: ({ groupjid, action, participants }) =>
       request('POST', '/group/updateParticipants', { body: { groupjid, action, participants } }),

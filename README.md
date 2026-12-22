@@ -38,6 +38,7 @@ assim que existe na uazapi, sem mexer em variável. Convidados veem só as deles
 | `update_chat` | Marca a conversa como lida, fixa, arquiva ou silencia (não envia nada) |
 | `send_menu` | Botões de resposta rápida, lista de opções ou enquete |
 | `pin_message` | Fixa ou desafixa uma mensagem na conversa ou no grupo (1, 7 ou 30 dias) |
+| `create_group` | Cria um grupo com nome e participantes (só com o ok do usuário); não repete se já houver um com o mesmo nome |
 | `update_group_members` | Adiciona, remove, promove, tira de admin, aprova ou recusa pedidos no grupo |
 | `save_contact` | Salva um número na agenda do WhatsApp (não envia nada) |
 | `message_status` | Quem recebeu e quem leu uma mensagem enviada |

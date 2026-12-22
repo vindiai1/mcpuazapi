@@ -69,6 +69,9 @@ function formatMember(p) {
   });
 }
 
+// Grupos sendo criados agora ("instância|nome"): uma chamada repetida no meio não cria outro.
+const creatingGroups = new Set();
+
 function messageText(m) {
   if (m.text) return m.text;
   const c = m.content;
@@ -1786,6 +1789,55 @@ export function createMcpServer({ registry, allowSend, store, monitor, transcrib
         const inst = await registry.get(instance);
         const r = await inst.client.pinMessage({ id: message_id, pin, duration: Number(days) });
         return clean({ pinned: pin, days: pin ? Number(days) : undefined, instance: inst.name, message_id, status: r?.status });
+      }),
+    );
+
+    server.registerTool(
+      'create_group',
+      {
+        title: 'Criar grupo',
+        description:
+          'Cria um grupo no WhatsApp a partir de uma instância, que entra como dona do grupo. As pessoas são adicionadas e avisadas na hora: ' +
+          'antes, mostre ao usuário o nome do grupo, cada participante (nome e número) e a instância, e só crie depois do ok dele. ' +
+          'Não manda mensagem no grupo. Se a instância já tiver um grupo com o mesmo nome, nada é criado e volta created: false com o grupo existente. ' +
+          'A resposta traz quem entrou (members) e quem não pôde ser adicionado (notAdded): conte ao usuário. ' +
+          'Se der erro de rede, veja list_groups com refresh: true antes de repetir.',
+        inputSchema: {
+          name: z.string().trim().min(1).max(100).describe('Nome do grupo'),
+          participants: z.array(z.string()).min(1).max(50).describe('Números com DDI, ex.: 5511999999999. Não precisa incluir o número da instância'),
+          instance: instanceParam,
+          allow_same_name: z.boolean().default(false).describe('Criar mesmo que já exista um grupo com esse nome nesta instância (só se o usuário pedir)'),
+        },
+        annotations: WRITE,
+      },
+      wrap(async ({ name, participants, instance, allow_same_name }) => {
+        const numbers = [...new Set(participants.map((n) => (String(n).includes('@') ? String(n).trim() : String(n).replace(/\D/g, ''))))];
+        const bad = participants.filter((n) => !String(n).includes('@') && !/^\d{8,15}$/.test(String(n).replace(/\D/g, '')));
+        if (bad.length) throw new Error(`Número inválido (use DDI + número): ${bad.join(', ')}. Nada foi criado.`);
+        const inst = await registry.get(instance);
+        const norm = (s) => String(s || '').trim().toLowerCase();
+        const key = `${inst.name}|${norm(name)}`;
+        if (creatingGroups.has(key)) throw new Error(`O grupo "${name}" já está sendo criado em ${inst.name}. Veja list_groups com refresh: true daqui a pouco, sem repetir.`);
+        creatingGroups.add(key);
+        try {
+          if (!allow_same_name) {
+            const found = await inst.client.listGroups({ search: name, limit: 200, force: true });
+            const same = (found?.groups || []).filter((g) => norm(g.Name) === norm(name));
+            if (same.length) {
+              return { created: false, instance: inst.name, reason: 'Já existe grupo com esse nome nesta instância; nada foi criado.', existing: same.map(formatGroupSummary) };
+            }
+          }
+          const r = await inst.client.createGroup({ name, participants: numbers });
+          const g = r?.group || r || {};
+          const all = Array.isArray(g.Participants) ? g.Participants : [];
+          const notAdded = [...new Set([...(r?.failed || []), ...all.filter((p) => p.Error).map((p) => p.PhoneNumber || p.JID)])];
+          return {
+            ...clean({ created: true, instance: inst.name, group_id: g.JID, name: g.Name || name, members: all.filter((p) => !p.Error).map(formatMember) }),
+            notAdded,
+          };
+        } finally {
+          creatingGroups.delete(key);
+        }
       }),
     );
 
